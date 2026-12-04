@@ -34,7 +34,7 @@ def synthesize(taps, seconds=2.3):
 def stream_audio(samples, capsys):
     clock = {"now": 0.0}
     class FakeMic:
-        def __init__(self, cfg, filter_cfg):
+        def __init__(self, cfg, filter_cfg, *, guard):
             self.cursor = 0
             self.bandpass = StatefulBandpass(make_bandpass(50, 800, SAMPLE_RATE))
         def __enter__(self):
@@ -64,6 +64,9 @@ def stream_audio(samples, capsys):
     }
     with ExitStack() as stack:
         stack.enter_context(patch("tabletap.bridge.MicCapture", FakeMic))
+        stack.enter_context(patch("tabletap.bridge.CaptureGuard"))
+        lock = stack.enter_context(patch("tabletap.bridge.PIDLock"))
+        lock.return_value.acquire.return_value = True
         stack.enter_context(patch("tabletap.bridge.load_config", return_value=cfg))
         stack.enter_context(patch("tabletap.bridge.time.monotonic", side_effect=lambda: clock["now"]))
         run_bridge(config_path="/synthetic", dry_run=True)

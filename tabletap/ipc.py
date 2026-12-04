@@ -173,6 +173,8 @@ class ControlHub:
                 return {"error":"Listener stopping"}
             if command == "arm" and (self.last_state.get("type") != "ready" or not self.last_state.get("dry_run")):
                 return {"error":"Start safe preview before arming"}
+            if command == "arm" and not self.last_state.get("verified"):
+                return {"error":"Microphone needs calibration or a quiet check before arming"}
             self.pending = request
             self.last_state = {"type":"transition", "message":"Applying " + command}
             self.last_level = None
@@ -199,7 +201,7 @@ class ControlHub:
         with self.guard:
             if kind in ("ready", "level") and self.interrupted.is_set():
                 return  # Do not expose a stale ready snapshot during an accepted transition.
-            if kind in ("ready", "transition", "error", "stopped"):
+            if kind in ("ready", "transition", "error", "stopped", "capture_changed", "live_expired"):
                 self.last_state = record
                 if kind != "ready":
                     self.last_level = None

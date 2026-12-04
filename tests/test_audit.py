@@ -43,6 +43,16 @@ def test_bridge_dispatched_action_is_fatal_even_if_no_patterns():
     assert a.result(30, 10, True)["status"] == "error"
 
 
+def test_capture_change_invalidates_in_progress_audit():
+    stats = WorkNoiseStats()
+    stats.consume('{"type":"ready","dry_run":true}')
+    stats.consume('{"type":"level","db":-60,"threshold_db":-30}')
+    stats.consume('{"type":"capture_changed","message":"Microphone changed"}')
+    result = stats.result(30, 10, False)
+    assert result["status"] == "error"
+    assert result["error"] == "Microphone changed"
+
+
 def test_audit_fails_when_child_does_not_ready_or_exits_early():
     report = observe_work(.05, command=[sys.executable, "-u", "-c", "print('nothing useful')"],
                           startup_timeout_sec=.2)

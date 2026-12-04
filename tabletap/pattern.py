@@ -13,9 +13,9 @@ class TapPattern(Enum):
 class TapEvent:
     __slots__ = ("pattern", "timestamp")
 
-    def __init__(self, pattern: TapPattern):
+    def __init__(self, pattern: TapPattern, now=None):
         self.pattern = pattern
-        self.timestamp = time.monotonic()
+        self.timestamp = time.monotonic() if now is None else now
 
     def key(self) -> str:
         return self.pattern.value
@@ -31,8 +31,8 @@ class PatternDetector:
         self._last_tap_time = float("-inf")
         self.reset()
 
-    def feed(self):
-        now = time.monotonic()
+    def feed(self, now=None):
+        now = time.monotonic() if now is None else now
         if self._overflow:
             self._last_overflow_tap = now
             return
@@ -47,8 +47,8 @@ class PatternDetector:
         elif self._tap_count == 1:
             self._first_tap_time = now
 
-    def check_window_timeout(self) -> Optional[TapEvent]:
-        now = time.monotonic()
+    def check_window_timeout(self, now=None) -> Optional[TapEvent]:
+        now = time.monotonic() if now is None else now
         if self._overflow:
             if now - self._last_overflow_tap >= 0.45:
                 self.reset()
@@ -59,10 +59,36 @@ class PatternDetector:
         pattern = (TapPattern.SINGLE, TapPattern.DOUBLE,
                    TapPattern.TRIPLE, TapPattern.QUADRUPLE)[self._tap_count - 1]
         self._tap_count = 0
-        return TapEvent(pattern)
+        return TapEvent(pattern, now)
 
     def reset(self):
         self._overflow = False
         self._last_overflow_tap = float("-inf")
         self._tap_count = 0
         self._first_tap_time = 0.0
+
+
+class DoubleTapDetector:
+    def __init__(self, min_ms: int, max_ms: int):
+        self.minimum = min_ms / 1000
+        self.maximum = max_ms / 1000
+        self.first = None
+        self.blocked_until = float("-inf")
+
+    def feed(self, now, onset=None):
+        onset = now if onset is None else onset
+        if now < self.blocked_until:
+            # Require a quiet interval after a burst before starting a new pair.
+            self.blocked_until = now + self.maximum
+            return None
+        if self.first is None or onset - self.first > self.maximum:
+            self.first = onset
+            return None
+        if onset - self.first < self.minimum:
+            return None
+        self.first = None
+        self.blocked_until = now + self.maximum
+        return TapEvent(TapPattern.DOUBLE, now)
+
+    def reset(self):
+        self.first = None

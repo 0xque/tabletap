@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync, mkdirSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import {
-  actionFieldPath, getActionRows, getProfiles, readTableConfig, updateConfigField, updateConfigAction,
+  actionFieldPath, getActionRows, getProfiles, gestureRows, doubleTapOnly, readTableConfig, updateConfigField, updateConfigAction,
   createActionProfile, clearAction, deleteActionProfile, type Action, type TableConfig,
 } from "./config-store.ts"
 import { SAFE_ARM, requestArm, confirmArm, expireArm, type ArmState } from "./safety.ts"
@@ -25,7 +25,7 @@ type MicDevice = {
 }
 
 type BridgeMessage =
-  | { type: "ready"; category: string; dry_run: boolean; threshold_db: number; config_path?: string }
+  | { type: "ready"; category: string; dry_run: boolean; threshold_db: number; verified: boolean; message?: string | null; config_path?: string }
   | { type: "transition"; message: string }
   | { type: "level"; db: number; threshold_db: number; spike: boolean }
   | { type: "gesture"; pattern: string; action: string; dispatched: boolean }
@@ -35,7 +35,7 @@ type BridgeMessage =
   | { type: "rejected"; reason: string; db?: number; threshold_db?: number }
   | { type: "near_miss"; db: number; threshold_db: number; attack_db: number }
   | { type: "impact_sample"; db: number; accepted: true }
-  | { type: "live_expired"; message: string }
+  | { type: "live_expired" | "capture_changed"; message: string }
 
 const [activeTheme, setActiveTheme] = createSignal<PaletteName>("midnight")
 // Palette getters stay reactive in Solid JSX without repeating colors on every screen.
@@ -106,6 +106,7 @@ function App() {
   const [armState, setArmState] = createSignal<ArmState>(SAFE_ARM)
   const [attached, setAttached] = createSignal(false)
   const [remoteLive, setRemoteLive] = createSignal(false)
+  const [verified, setVerified] = createSignal(false)
   const [remoteConfig, setRemoteConfig] = createSignal(CONFIG)
   const preview = createMemo(() => attached() ? !remoteLive() : armState().mode !== "live")
   const [level, setLevel] = createSignal(-80)
@@ -158,7 +159,13 @@ function App() {
   const screens = createMemo(() => PAGES)
   const narrow = createMemo(() => dimensions().width < 85)
   const panelWidth = createMemo(() => Math.max(20, Math.min(dimensions().width - 8, 80)))
-  const rows = createMemo(() => getActionRows(config(), profile()))
+  const rows = createMemo(() => gestureRows(config(), profile()))
+  const mode = createMemo(() => doubleTapOnly(config()) ? "Double tap" : "Legacy counts")
+  const micName = createMemo(() => {
+    const index = config().audio?.device_index
+    return micDevices().find((device) => index == null ? device.default : device.index === index)?.name
+      || (index == null ? "System default" : "Device " + String(index))
+  })
   const isListening = createMemo(() => state() === "LISTENING" || state() === "PREVIEW")
   const waveText = createMemo(() => wave().map((value) => WAVE[Math.max(0, Math.min(7, value))] || "▁").join(""))
 
@@ -231,6 +238,16 @@ function App() {
       void backgroundCommand("safe").then(result => setNotice(result?.error || "Disarm requested"))
       return
     }
+    if (!verified()) {
+      setNotice("Microphone needs calibration or a quiet check. Press c to calibrate.")
+      return
+    }
+    if ((!attached() || remoteConfig() === CONFIG) && !rows().some(([key, action]) => action.value?.trim()
+      && (doubleTapOnly(config()) ? ["double", "2"].includes(key) : ["single", "double", "triple", "1", "2", "3"].includes(key)
+        || (config().detection?.enable_four_taps === true && ["quadruple", "4"].includes(key))))) {
+      setNotice("Choose an action on the Actions tab before arming.")
+      return
+    }
     const next = requestArm(armState(), Date.now())
     setSafety(next)
     setNotice(next.mode === "confirm"
@@ -238,7 +255,7 @@ function App() {
       : "Live authorization cancelled · safe preview")
   }
   function confirmLive() {
-    if (IS_DEMO || !isListening()) return
+    if (IS_DEMO || !isListening() || !verified()) return
     const next = confirmArm(armState(), Date.now())
     if (next.mode !== "live") {
       setSafety(SAFE_ARM)
@@ -324,9 +341,11 @@ function App() {
   }
   function onMessage(m: BridgeMessage) {
     if (m.type === "transition") {
+      setVerified(false)
       setState("STARTING")
       setNotice(m.message)
     } else if (m.type === "ready") {
+      setVerified(m.verified === true)
       if (attached()) {
         setRemoteLive(!m.dry_run)
         setRemoteConfig(m.config_path || CONFIG)
@@ -341,7 +360,7 @@ function App() {
       }
       setState(m.dry_run ? "PREVIEW" : "LISTENING")
       setThreshold(m.threshold_db)
-      setNotice((attached() ? "Background listener connected" : "Microphone active") + " · profile: " + (m.category || "default"))
+      setNotice(m.message || (m.dry_run ? "Ready in preview. Test your gesture, then press v to arm." : "Live actions armed. Press x to stop."))
       addLog("Microphone connected")
     } else if (m.type === "level") {
       setLevel(m.db)
@@ -357,10 +376,12 @@ function App() {
         : m.pattern.toUpperCase() + (m.status === "dismissed" ? "  menu dismissed" : "  command launched")
       addLog(resultText)
       setNotice(resultText)
-    } else if (m.type === "live_expired") {
+    } else if (m.type === "live_expired" || m.type === "capture_changed") {
+      setVerified(false)
+      setRemoteLive(false)
       setSafety(SAFE_ARM, false)
-      addLog("Python bridge expired live authorization; switching to preview")
-      setNotice("LIVE ACTIONS EXPIRED · restarting safe preview")
+      addLog(m.message)
+      setNotice(m.message)
       if (!attached()) void startBridge(true)
     } else if (m.type === "impact_sample") {
       if (preview()) setCandidate({db:m.db, accepted:true})
@@ -371,6 +392,7 @@ function App() {
       setRejected((v) => v + 1)
       if (rejected() % 10 === 1) addLog("Ignored noise: " + m.reason + (m.db === undefined ? "" : ` · ${m.db} dB / limit ${m.threshold_db} dB`))
     } else if (m.type === "error") {
+      setVerified(false)
       setSafety(SAFE_ARM, false)
       setState("ERROR")
       setNotice(m.message)
@@ -407,6 +429,7 @@ function App() {
     if (acousticBusy()) return
     setCandidate(null)
     const ticket = ++listenerRequest
+    setVerified(false)
     const wasRemote = attached()
     const oldRemoteConfig = remoteConfig()
     await stopBridge(false, forceStop)
@@ -458,6 +481,7 @@ function App() {
     if (attachOnly) return
     setState("STARTING")
     setNotice("Opening microphone…")
+    const liveRequested = !preview()
     const args = [PYTHON, "-u", "-m", "tabletap", "bridge"]
     if (profile() !== "default") args.push("--category", profile())
     if (preview()) {
@@ -476,7 +500,9 @@ function App() {
         if (bridge !== proc) return
         bridge = null
         setSafety(SAFE_ARM, false)
-        if (state() !== "ERROR") {
+        if (code === 2 && liveRequested) {
+          void startBridge()
+        } else if (state() !== "ERROR") {
           setState("STOPPED")
           setNotice("Listener exited (" + code + "). Press space to retry.")
         }
@@ -803,7 +829,11 @@ function App() {
               if (typeof data.db === "number") setLevel(data.db)
               setNotice(phase === "noise" ? "Stay quiet while measuring room noise…" :
                 phase === "work" ? "TYPE, SPEAK AND CLICK NORMALLY NOW." :
-                phase === "tap" ? (config().calibration?.personalized ? "MAKE AT LEAST 6 SEPARATE SOFT AND NORMAL TAPS." : "TAP YOUR DESK 5–10 TIMES NOW.") :
+                phase === "tap" ? (doubleTapOnly(config()) ? "Tap in pairs. Pause between pairs." :
+                  config().calibration?.personalized ? "Make at least six separate soft and normal taps." :
+                  "Tap your desk as you normally would.") :
+                phase === "verify_work" ? "Type, speak and click again. Avoid deliberate taps." :
+                phase.startsWith("pair_") ? "Pair " + phase.slice(5) + "/10. Tap twice, then pause." :
                 "Get ready to tap your desk…")
             } else if (data.type === "calibration_done") {
               setConfig(readConfig())
@@ -823,6 +853,7 @@ function App() {
       await consumed
       calibration = null
       if (result !== 0) {
+        setConfig(readConfig())
         setCalPhase(calibrationCancelled ? "cancelled" : "failed")
         setNotice(calibrationCancelled ? "Calibration cancelled. Old settings preserved." :
                   "Calibration failed: " + (errorMessage || "microphone unavailable"))
@@ -1041,6 +1072,11 @@ function App() {
     else if (key.name === "v") requestLive()
     else if (key.name === "y") confirmLive()
     else if (key.name === "c") void calibrate()
+    else if ((page() === 0 || page() === 3) && key.name === "m") cycleMicrophone()
+    else if (page() === 0 && key.name === "a") {
+      setPage(1)
+      setSelected(0)
+    }
     else if (key.name === "?") setHelp((v) => !v)
     else if ((key.ctrl && key.name === "k") || key.name === "/" || key.name === ":") openPalette()
     else if ((key.shift && key.name === "t") || (page() === 3 && key.name === "h")) switchTheme(nextPalette(activeTheme()))
@@ -1057,8 +1093,12 @@ function App() {
     } else if (page() === 3) {
       if (key.name === "+" || key.name === "=") adjustThreshold(2)
       if (key.name === "-") adjustThreshold(-2)
-      if (key.name === "m") cycleMicrophone()
       if (key.name === "f") toggleFourTaps()
+      if (key.name === "d") {
+        setSelected(0)
+        const next = doubleTapOnly(config()) ? "count" : "double"
+        void saveField(["detection", "gesture_mode"], next, "gesture mode. Recalibrate before arming")
+      }
       if (key.name === "g") saveField(["calibration", "personalized"], config().calibration?.personalized !== true, "calibration mode (press c to recalibrate)")
     }
   })
@@ -1074,7 +1114,7 @@ function App() {
     }
     setConfig(current)
     setActiveTheme(readPreferences().theme || "midnight")
-    void refreshDevices()
+    if (!IS_DEMO) void refreshDevices()
     if (!getProfiles(current).includes(profile())) setProfile("default")
     if (IS_DEMO) {
       setState("DEMO")
@@ -1131,9 +1171,10 @@ function App() {
           <Show when={!narrow()} fallback={<text fg={theme.accent} attributes={TextAttributes.BOLD}>◈  T A B L E T A P</text>}>
             <ascii_font text="tabletap" font="tiny" />
           </Show>
-          <text fg={theme.dim}>tap your desk. trigger your workflow.</text>
-          <Show when={config().detection?.noise_floor_db === undefined}>
-            <text fg={theme.amber}>Not calibrated yet · press c for quiet → typing → taps</text>
+          <text fg={theme.dim}>m Microphone · c Calibrate · a Action · Space Test · v then y Arm</text>
+          <text fg={theme.text}>{micName()} · Desk {config().calibration?.active_name || "default"} · {mode()}</text>
+          <Show when={!IS_DEMO && !verified()}>
+            <text fg={theme.amber}>{config().calibration?.validated ? "Start preview to verify the microphone" : "Needs calibration"}</text>
           </Show>
           <box width={panelWidth()} marginTop={2} paddingX={2} paddingY={1} backgroundColor={theme.pane} border={["left"]} borderColor={theme.accent} gap={1}>
             <box flexDirection="row" justifyContent="space-between">
@@ -1149,7 +1190,7 @@ function App() {
           <box width={panelWidth()} marginTop={1} flexDirection={narrow() ? "column" : "row"} justifyContent="space-between" gap={2}>
             <box width={narrow() ? "100%" : "55%"} backgroundColor={theme.pane} paddingX={2} paddingY={1}>
               <text fg={theme.accent}>ACTIVE MAPPINGS</text>
-              <For each={rows().slice(0, 4)}>{([key, action]) =>
+              <For each={rows().filter(([key]) => !doubleTapOnly(config()) || ["double", "2"].includes(key)).slice(0, 4)}>{([key, action]) =>
                 <text fg={theme.text}>{truncate(key.padEnd(11) + " → " + (action?.name || action?.value || "not assigned"), 37)}</text>
               }</For>
             </box>
@@ -1248,12 +1289,8 @@ function App() {
       <Show when={page() === 2}>
         <box flexGrow={1} justifyContent="center" alignItems="center" gap={2}>
           <text fg={theme.accent} attributes={TextAttributes.BOLD}>CALIBRATE YOUR DESK</text>
-          <text fg={theme.dim}>Three phases: quiet, normal typing/speaking/clicking, then desk taps. Esc cancels.</text>
+          <text fg={theme.dim}>Measure quiet, normal work and taps. Then test ten fresh pairs and normal work.</text>
           <box width={Math.max(22, Math.min(70, dimensions().width - 8))} padding={2} backgroundColor={theme.pane} border borderColor={theme.border} gap={1}>
-            <text fg={theme.text}>01  Quiet room      ·  measure ambient noise</text>
-            <text fg={theme.text}>02  Work normally   ·  type, speak and click (negative examples)</text>
-            <text fg={theme.text}>03  Tap surface     ·  {config().calibration?.personalized ? "6+ separate soft and normal taps" : "learn deliberate desk knocks"}</text>
-            <text fg={theme.text}>04  Save threshold  ·  require knocks louder than typing</text>
             <text fg={theme.dim}>Saved noise floor: {config().detection?.noise_floor_db ?? "not calibrated"} dB</text>
             <text fg={theme.dim}>Saved work peak:   {config().detection?.work_peak_db ?? "not calibrated"} dB</text>
             <text fg={theme.dim}>Saved tap reference: {config().detection?.slam_peak_db ?? "not calibrated"} dB</text>
@@ -1261,7 +1298,7 @@ function App() {
             <text fg={theme.accent}>Phase: {calPhase().toUpperCase()}  {calProgress()}%</text>
             <text fg={theme.good}>{"━".repeat(Math.round(calProgress() / 5))}<span style={{ fg: theme.border }}>{"┄".repeat(20 - Math.round(calProgress() / 5))}</span></text>
           </box>
-          <text fg={calibrating() ? theme.amber : theme.good}>{calibrating() ? (calPhase() === "tap" ? "● TAP YOUR DESK NOW — Esc to cancel" : calPhase() === "work" ? "● TYPE and CLICK like normal — Esc cancels" : "● Stay quiet until instructed — Esc to cancel") : "Press c to begin calibration"}</text>
+          <text fg={calibrating() ? theme.amber : theme.good}>{calibrating() ? notice() + " Esc cancels." : "Press c to begin calibration"}</text>
         </box>
       </Show>
       <Show when={page() === 3}>
@@ -1280,6 +1317,8 @@ function App() {
             <text fg={theme.dim}>Press m to cycle microphone inputs ({micDevices().length} detected)</text>
             <text fg={theme.text}>Sampling rate  {String(config().audio?.sample_rate ?? 44100)} Hz</text>
             <text fg={theme.text}>Bandpass       {String(config().filter?.low ?? 50)} – {String(config().filter?.high ?? 800)} Hz</text>
+            <text fg={theme.text}>Gesture mode    {mode()} · d switches mode and requires recalibration</text>
+            <text fg={theme.dim}>Legacy mappings are kept when you switch modes.</text>
             <text fg={theme.text}>Rhythm window  {config().detection?.rhythm_window_ms ?? 800} ms</text>
             <text fg={theme.text}>Four taps      {config().detection?.enable_four_taps === true ? "ENABLED" : "DISABLED (safer)"} · press f to toggle</text>
             <text fg={theme.text}>Calibration    {config().calibration?.personalized ? "Personalized" : "Standard"} · g to switch, c to recalibrate</text>

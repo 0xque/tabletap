@@ -38,7 +38,6 @@ def test_calibration_disconnect_is_machine_readable(capsys):
     cfg = {"audio": {}, "filter": {}}
     with patch("tabletap.bridge.load_config", return_value=cfg), \
          patch("tabletap.bridge.PIDLock") as lock, \
-         patch("tabletap.bridge.device_identity", return_value="fake-device"), \
          patch("tabletap.calibrate.calibrate", side_effect=MicDisconnected("USB mic removed")):
         lock.return_value.acquire.return_value = True
         result = run_calibration(config_path="/synthetic")
@@ -62,7 +61,6 @@ def test_user_service_uses_invoking_python_and_no_fake_display(tmp_path, monkeyp
     content = render_user_service(venv_python)
     assert f'ExecStart="{venv_python}" -m tabletap start' in content
     assert " start --preview" in content
-    assert " start --preview" not in render_user_service(venv_python, live=True)
     assert "DISPLAY=:0" not in content
     assert "WAYLAND_DISPLAY=wayland-0" not in content
     unit = install_user_service(venv_python)

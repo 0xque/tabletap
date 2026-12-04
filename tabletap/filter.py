@@ -121,6 +121,7 @@ class ImpactDetector:
         self._pending_since = None
         self._pending_peak = None
         self.confirmed_peak = None
+        self.confirmed_onset = None
         self._last_accepted_at = float("-inf")
         self._armed = True
         self.rejected_reason = None
@@ -133,6 +134,7 @@ class ImpactDetector:
         self.rejected_reason = None
         self.near_miss = None
         self.confirmed_peak = None
+        self.confirmed_onset = None
         rise = 0.0 if self._previous_db is None else db - self._previous_db
         self._previous_db = db
         if broadband:
@@ -152,7 +154,8 @@ class ImpactDetector:
                     self.rejected_reason = "sustained noise"
                     self._pending_since = None
                 return False
-            duration = now - self._pending_since
+            started = self._pending_since
+            duration = now - started
             self._pending_since = None
             self._armed = True
             if duration > self.max_width:
@@ -163,6 +166,7 @@ class ImpactDetector:
                 return False
             self._last_accepted_at = now
             self.confirmed_peak = self._pending_peak
+            self.confirmed_onset = started
             return True
 
         if not active:

@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from ruamel.yaml import YAML
 
 log = logging.getLogger("tabletap")
 
@@ -60,6 +59,21 @@ def validate_config(cfg: dict) -> list[str]:
     return warnings
 
 
+def gesture_mode(cfg: dict) -> str:
+    mode = cfg.get("detection", {}).get("gesture_mode", "count")
+    if mode not in ("count", "double"):
+        raise ValueError("detection.gesture_mode must be count or double")
+    return mode
+
+
+def pair_bounds(detection: dict) -> tuple[int, int]:
+    low = detection.get("pair_min_ms", 150)
+    high = detection.get("pair_max_ms", 450)
+    if type(low) is not int or type(high) is not int or not 50 <= low < high <= 800:
+        raise ValueError("Double-tap timing must be between 50 and 800 ms, in increasing order")
+    return low, high
+
+
 def load_config(path: str | Path | None = None) -> dict[str, Any]:
     if path:
         p = Path(path)
@@ -82,6 +96,8 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     for section in ("audio", "filter", "detection", "actions", "calibration"):
         if section in cfg and not isinstance(cfg[section], dict):
             raise ValueError(f"Configuration section {section!r} must be a mapping")
+    gesture_mode(cfg)
+    pair_bounds(cfg.get("detection", {}))
     warnings = validate_config(cfg)
     for warning in warnings:
         log.warning(f"Config validation: {warning}")
@@ -102,6 +118,8 @@ def init_config(dest: str | Path | None = None) -> Path:
 
 
 def edit_config(path, mutate, fallback=None) -> Path:
+    from ruamel.yaml import YAML
+
     path = Path(path) if path is not None else DEFAULT_PATHS[0]
     path.parent.mkdir(parents=True, exist_ok=True)
     editor = YAML()
@@ -139,16 +157,33 @@ def edit_config(path, mutate, fallback=None) -> Path:
     return path
 
 
-def save_calibration(cfg: dict, calibration: dict, path: Path | None = None, identity=None) -> Path:
+def invalidate_calibration(path) -> None:
+    def invalidate(document):
+        cal = document.get("calibration", {})
+        cal.pop("validated", None)
+        entry = cal.get("profiles", {}).get(cal.get("active_name"), {}).get(cal.get("device_key"))
+        if entry is not None:
+            entry.pop("validated", None)
+    edit_config(path, invalidate)
+
+
+def save_calibration(cfg: dict, calibration: dict, path: Path | None = None, identity=None, *, reset_offset=True) -> Path:
     """Persist calibration without discarding other settings and comments."""
-    from .acoustic_profiles import FIELDS, remember, device_identity
+    from .acoustic_profiles import FIELDS, device_identity, remember, validation_settings
     values = {key: float(calibration[key]) for key in FIELDS if key in calibration}
+    values.update({key: calibration[key] for key in ("pair_min_ms", "pair_max_ms") if key in calibration})
+
     def update(document):
         if identity is not None and device_identity(document) != identity:
             raise ValueError("Microphone/settings changed during calibration; retry")
         document.setdefault("detection", {}).update(values)
         if identity is not None:
-            document.setdefault("filter", {})["sensitivity_offset_db"] = 0
+            if reset_offset:
+                document.setdefault("filter", {})["sensitivity_offset_db"] = 0
+            validated = calibration.get("validated")
+            if validated is not None and validated != validation_settings(document):
+                raise ValueError("Detection settings changed during calibration; retry")
+            document.setdefault("calibration", {})["validated"] = validated
             remember(document, identity)
     path = edit_config(path, update, fallback=cfg)
     cfg.setdefault("detection", {}).update(values)

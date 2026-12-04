@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   actionFieldPath, getActionRows, getProfiles, readTableConfig, updateConfigField, updateConfigAction,
-  createActionProfile, clearAction, deleteActionProfile,
+  createActionProfile, clearAction, deleteActionProfile, gestureRows,
 } from "./config-store.ts"
 
 function fixture() {
@@ -164,4 +164,19 @@ test("old hold mappings are not shown or editable as gestures", () => {
   const config = {actions:{single:{type:"exec" as const,value:"foot"},long:{type:"exec" as const,value:"old-command"}},detection:{enable_hold_gestures:true}}
   expect(getActionRows(config,"default").map(([key])=>key)).toEqual(["single","double","triple","quadruple"])
   expect(()=>actionFieldPath("default","long","value")).toThrow(/Invalid gesture/)
+})
+
+
+test("opting into double tap preserves existing count and category mappings", () => {
+  const { dir, path } = fixture()
+  try {
+    const original = readTableConfig(path)
+    expect(gestureRows(original, "default").map(([key]) => key)).toEqual(["single", "double", "triple", "quadruple"])
+    const changed = updateConfigField(path, ["detection", "gesture_mode"], "double")
+    expect(gestureRows(changed, "default").map(([key]) => key)).toEqual(["double"])
+    expect(changed.actions).toEqual(original.actions)
+    expect(readFileSync(path + ".bak", "utf8")).toContain("spotify # original action")
+    const restored = updateConfigField(path, ["detection", "gesture_mode"], "count")
+    expect(gestureRows(restored, "default")).toEqual(gestureRows(original, "default"))
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })

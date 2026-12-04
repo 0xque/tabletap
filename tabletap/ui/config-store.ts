@@ -11,10 +11,10 @@ export type Action = { name?: string; type?: "key" | "exec" | "script" | "builti
 export type TableConfig = {
   // YAML contains both flat gesture actions and numbered profile maps.
   actions: Record<string, Action | Record<string | number, Action>>
-  detection?: Record<string, number | boolean>
+  detection?: Record<string, number | boolean | string> & { gesture_mode?: "double" | "count" }
   filter?: Record<string, number | boolean>
   audio?: Record<string, unknown>
-  calibration?: { personalized?: boolean; duration_sec?: number; active_name?: string; required?: boolean }
+  calibration?: { personalized?: boolean; duration_sec?: number; active_name?: string; required?: boolean; validated?: string | null }
 }
 
 export const FOUR_GESTURES = ["single", "double", "triple", "quadruple"] as const
@@ -42,6 +42,17 @@ export function getProfiles(config: TableConfig): string[] {
     )
     .map(([name]) => name)
   return ["default", ...categories]
+}
+
+export function doubleTapOnly(config: TableConfig): boolean {
+  return config.detection?.gesture_mode === "double"
+}
+
+export function gestureRows(config: TableConfig, profile: string): [string, Action][] {
+  const rows = getActionRows(config, profile)
+  return doubleTapOnly(config) && profile === "default"
+    ? rows.filter(([key]) => key === "double")
+    : rows
 }
 
 export function getActionRows(config: TableConfig, profile: string): [string, Action][] {

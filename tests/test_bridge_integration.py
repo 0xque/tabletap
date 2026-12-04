@@ -28,11 +28,11 @@ def make_trace(pattern: list[float]):
     return sorted(frames, key=lambda x: x[0])
 
 
-def simulate(trace, capsys, category=None):
+def simulate(trace, capsys, category=None, mode=None):
     current = {"db": -60.0, "now": 0.0}
 
     class FakeMic:
-        def __init__(self, cfg, filter_cfg):
+        def __init__(self, cfg, filter_cfg, *, guard):
             self.frames = iter(trace)
 
         def __enter__(self):
@@ -70,10 +70,15 @@ def simulate(trace, capsys, category=None):
             },
         },
     }
+    if mode is not None:
+        cfg["detection"]["gesture_mode"] = mode
     with ExitStack() as stack:
         stack.enter_context(patch("tabletap.bridge.MicCapture", FakeMic))
         stack.enter_context(patch("tabletap.bridge.load_config", return_value=cfg))
-        stack.enter_context(patch("tabletap.bridge.rms_db", side_effect=lambda _: current["db"]))
+        stack.enter_context(patch("tabletap.bridge.CaptureGuard"))
+        lock = stack.enter_context(patch("tabletap.bridge.PIDLock"))
+        lock.return_value.acquire.return_value = True
+        stack.enter_context(patch("tabletap.recognition.rms_db", side_effect=lambda _: current["db"]))
         stack.enter_context(patch("tabletap.bridge.time.monotonic", side_effect=lambda: current["now"]))
         run_bridge(config_path="/synthetic", category=category, dry_run=True)
     return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
@@ -119,7 +124,7 @@ def test_python_live_deadline_is_enforced_even_without_tui(capsys):
     clock = {"now": 0.0}
 
     class SteadyMic:
-        def __init__(self, *_a):
+        def __init__(self, *_a, **_kw):
             pass
         def __enter__(self):
             return self
@@ -134,7 +139,9 @@ def test_python_live_deadline_is_enforced_even_without_tui(capsys):
     with patch("tabletap.bridge.load_config", return_value=config), \
          patch("tabletap.bridge.MicCapture", SteadyMic), \
          patch("tabletap.bridge.PIDLock") as lock, \
-         patch("tabletap.bridge.rms_db", return_value=-70.0), \
+         patch("tabletap.bridge.CaptureGuard"), \
+         patch("tabletap.bridge.verify_live"), \
+         patch("tabletap.bridge.verify_capture", return_value=True), \
          patch("tabletap.bridge.time.monotonic", side_effect=lambda: clock["now"]):
         lock.return_value.acquire.return_value = True
         status = run_bridge(config_path="/fake", dry_run=False, live_seconds=0.05)

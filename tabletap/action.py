@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from .native_actions import execute_native
 from .workflow import parse_workflow
 from .launcher import profile_menu, choose_action
+from .mic import CaptureChanged
 
 try:
     import pynput
@@ -71,6 +72,8 @@ class ActionRunner:
         self._workflow_lock = threading.Lock()
         self._launcher_lock = threading.Lock()
         self.deadline = None
+        self.authorization = None
+        self.on_dispatch = None
         
         self._category_map = {}
         if category and category in actions_cfg:
@@ -80,18 +83,22 @@ class ActionRunner:
                     if isinstance(num, int) or (isinstance(num, str) and num.isdigit()):
                         self._category_map[int(num)] = action
 
-    def run(self, key: str):
+    def run(self, key: str, *, recognized_at=None):
         if self._cancelled.is_set() or self._launcher_lock.locked():
             return None
         action = self._get_action(key)
         if not isinstance(action, dict) or not str(action.get("value", "")).strip():
+            return None
+        try:
+            self._check_authorized()
+        except RuntimeError:
             return None
         if not self._slots.acquire(blocking=False):
             if self.on_result:
                 self.on_result(key, "failed", "Action workers busy; gesture dropped")
             return None
         try:
-            future = self._executor.submit(self._execute_action, action)
+            future = self._executor.submit(self._execute_action, action, dispatch=(key, recognized_at))
         except RuntimeError:
             self._slots.release()
             return None
@@ -161,8 +168,11 @@ class ActionRunner:
         
         return action
     
-    def _execute_action(self, action: dict[str, Any]):
-        self._check_authorized()
+    def _execute_action(self, action: dict[str, Any], *, dispatch=None):
+        self._check_authorized(force=True)
+        if dispatch is not None and self.on_dispatch is not None:
+            key, recognized_at = dispatch
+            self.on_dispatch(key, time.monotonic(), recognized_at)
         action_type = action.get("type", "key")
         value = action.get("value", "")
         if not value:
@@ -196,7 +206,13 @@ class ActionRunner:
         finally:
             self._launcher_lock.release()
 
-    def _check_authorized(self):
+    def _check_authorized(self, *, force=False):
+        if self.authorization is not None and not self._cancelled.is_set():
+            try:
+                self.authorization(force=force)
+            except CaptureChanged as exc:
+                self.cancel()
+                raise RuntimeError(str(exc)) from exc
         if self._cancelled.is_set() or (self.deadline is not None and time.monotonic() >= self.deadline):
             raise RuntimeError("Action cancelled: listener stopped or authorization expired")
 

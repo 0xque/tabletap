@@ -1,7 +1,8 @@
 """Background service: reuse the exact interactive JSONL recognition engine."""
 import logging
+import time
 
-from .bridge import run_bridge
+from .bridge import CAPTURE_CHANGED, run_bridge
 from .ipc import ControlHub
 from .lock import PIDLock
 from .config import load_config
@@ -16,15 +17,24 @@ def run_service(config_path=None, category=None, preview=False, hub_factory=Cont
         return 3
     try:
         with hub_factory() as hub:
-            dry_run = preview
+            dry_run = True
             seconds = None
+            recovering = False
             while True:
                 hub.publish("transition", message="Opening background microphone")
+                opened_at = time.monotonic()
                 status = run_bridge(config_path, category, dry_run, seconds,
                                     control=hub, held_lock=lock)
                 request = hub.take_request()
                 if request and request["command"] == "stop":
                     break
+                if status == CAPTURE_CHANGED:
+                    if recovering and time.monotonic() - opened_at < 2:
+                        return status
+                    dry_run, seconds = True, None
+                    recovering = True
+                    continue
+                recovering = False
                 if request:
                     command = request["command"]
                     if command == "arm":

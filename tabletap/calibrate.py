@@ -1,9 +1,12 @@
 import time
-import sys
+from copy import deepcopy
 
 import numpy as np
 
-from .mic import MicCapture, rms_db
+from .acoustic_profiles import snapshot, validation_settings, verify_live
+from .config import gesture_mode, load_config
+from .mic import CaptureGuard, MicCapture, rms_db
+from .recognition import Recognition
 from .filter import ImpactDetector, is_broadband_noise
 
 
@@ -40,144 +43,148 @@ def fit_personalized_threshold(noise_floor: float, work_peak: float, samples: li
     return weak, threshold, len(peaks)
 
 
-def calibrate(cfg: dict, duration_sec: int = None, margin_db: float = None, progress=None) -> dict:
-    audio_cfg = cfg.get("audio", {})
-    filter_cfg = cfg.get("filter", {})
-    cal_cfg = cfg.get("calibration", {})
-    personalized = cal_cfg.get("personalized", False) is True
+def learn_pair_timing(recognition, samples, floor):
+    onsets = []
+    for now, db, broadband in samples:
+        if broadband:
+            onsets.append(None)
+        if recognition.impact.feed(db, floor, now, broadband=broadband):
+            onsets.append(recognition.impact.confirmed_onset)
+    gaps = []
+    group = []
+    for onset in [*onsets, None]:
+        if onset is None or (group and onset - group[-1] > .65):
+            if len(group) == 2:
+                gaps.append(round((group[1] - group[0]) * 1000))
+            group.clear()
+        if onset is not None:
+            group.append(onset)
+    if len(gaps) < 3:
+        raise ValueError("Make three or more clear pairs, with a pause between pairs. Try a firmer surface.")
+    return max(50, min(gaps) - 70), min(800, max(gaps) + 70)
+
+
+def validate_calibration(candidate, read_phase, work_seconds):
+    """Check ten independently prompted pairs and normal work using frozen fit settings."""
+    recognition = Recognition(candidate)
+    seconds = 2.5
+    if not recognition.pair_mode:
+        seconds = max(seconds, recognition.pattern.rhythm_window + 1.5)
+    hits = 0
+    for trial in range(1, 11):
+        observed = []
+        # Each slot includes quiet time for the production detector to settle.
+        phase = f"pair_{trial}"
+        for now, raw, filtered in read_phase(phase, seconds):
+            _, _, _, event = recognition.feed(raw, filtered, now)
+            if event is not None:
+                observed.append(event.key())
+        hits += observed == ["double"]
+    overlap = False
+    for now, raw, filtered in read_phase("verify_work", work_seconds):
+        db, limit, _, event = recognition.feed(raw, filtered, now)
+        overlap |= db >= limit or event is not None
+    if hits != 10 or overlap:
+        raise ValueError(
+            f"Validation found {hits}/10 clear pairs"
+            + (" and normal work was too loud. " if overlap else ". ")
+            + "Try a firmer tap surface or move the microphone away from your keyboard, then recalibrate."
+        )
+
+
+def calibrate(cfg: dict, duration_sec: int = None, margin_db: float = None, progress=None, config_path=None, *, verify_only=False) -> dict:
+    audio = cfg.get("audio", {})
+    filt = cfg.get("filter", {})
+    calibration = cfg.get("calibration", {})
+    personalized = calibration.get("personalized") is True
     detection = cfg.get("detection", {})
-    duration = duration_sec if duration_sec is not None else cal_cfg.get("duration_sec", 5)
-    if not isinstance(duration, (int, float)) or duration <= 0:
+    double = gesture_mode(cfg) == "double"
+    duration = duration_sec if duration_sec is not None else calibration.get("duration_sec", 5)
+    if type(duration) not in (int, float) or not np.isfinite(duration) or duration <= 0:
         raise ValueError("Calibration duration must be greater than zero seconds")
 
-    print("[tabletap] Phase 1: Listening to ambient noise...")
-    print("[tabletap] Stay quiet for 5 seconds.")
-    sys.stdout.flush()
-
-    if progress is not None:
-        progress("noise", 0, duration, None)
-
-    noise_samples = []
-    start = time.monotonic()
-
-    with MicCapture(audio_cfg, filter_cfg) as mic:
-        while time.monotonic() - start < duration:
-            _, filtered = mic.read_filtered()
-            db = rms_db(filtered)
-            noise_samples.append(db)
-            elapsed = time.monotonic() - start
-            if progress is not None:
-                progress("noise", elapsed, duration, db)
-            bar_len = int((elapsed / duration) * 30)
-            sys.stdout.write(f"\r  [{('#' * bar_len).ljust(30)}] {db:.1f} dB")
-            sys.stdout.flush()
-
-    print()
-
-    if not noise_samples:
-        raise ValueError("No audio samples received during noise calibration")
-    noise_floor = float(np.percentile(noise_samples, 50))
-
-    print(f"\n[tabletap] Phase 2: TYPE, SPEAK and CLICK normally for {duration} seconds.")
-    if progress is not None:
-        progress("work", 0, duration, None)
-    work_samples = []
-    start = time.monotonic()
-    with MicCapture(audio_cfg, filter_cfg) as mic:
-        while time.monotonic() - start < duration:
-            _, filtered = mic.read_filtered()
-            db = rms_db(filtered)
-            work_samples.append(db)
-            if progress is not None:
-                progress("work", time.monotonic() - start, duration, db)
-    if not work_samples:
-        raise ValueError("No audio samples received during normal-working calibration")
-    work_peak = float(max(work_samples) if personalized else np.percentile(work_samples, 99.5))
-
-    print(f"\n[tabletap] Phase 3: Deliberately tap the desk for {duration} seconds!")
-    print("[tabletap] Make at least 6 separated soft and normal taps." if personalized else "[tabletap] Hit it like you would during normal use.")
-    sys.stdout.flush()
-
-    if progress is not None:
-        progress("prepare", 0, 2, None)
-    time.sleep(2)
-    if progress is not None:
-        progress("tap", 0, duration, None)
-
-    slam_samples = []
-    impact_samples = []
-    start = time.monotonic()
-
-    with MicCapture(audio_cfg, filter_cfg) as mic:
-        while time.monotonic() - start < duration:
-            raw, filtered = mic.read_filtered()
-            db = rms_db(filtered)
-            slam_samples.append(db)
-            now = time.monotonic()
-            elapsed = now - start
-            if personalized:
-                floor = max(noise_floor + 6.0, work_peak + 4.0)
-                broadband = bool(
-                    detection.get("broadband_guard", True)
-                    and db > floor - 12.0
-                    and rms_db(raw) > noise_floor + 14.0
-                    and is_broadband_noise(raw, audio_cfg.get("sample_rate", 44100))
-                )
-                impact_samples.append((now, float(db), broadband))
-            if progress is not None:
-                progress("tap", elapsed, duration, db)
-            bar_len = int((elapsed / duration) * 30)
-            spike = " <-- SLAM" if db > noise_floor + 10 else ""
-            sys.stdout.write(f"\r  [{('#' * bar_len).ljust(30)}] {db:.1f} dB{spike}")
-            sys.stdout.flush()
-
-    print()
-
-    # Short desk impacts occupy only a few audio chunks, so P90 over
-    # every chunk often represents quiet room audio, not taps.
-    # P98 samples the high-energy impacts without relying on one
-    # potentially clipped microphone frame.
-    if not slam_samples:
-        raise ValueError("No audio samples received during tap calibration")
-    slam_peak = float(np.percentile(slam_samples, 98))
-
-    gap = slam_peak - noise_floor
-    # Negative training examples: ordinary keyboard and mouse noise must NOT
-    # cross the minimum threshold even after adaptive-noise recalculation.
-    threshold = max(noise_floor + max(6.0, gap * 0.40), work_peak + 4.0)
-    if gap < 8.0 or threshold >= slam_peak - 2.0:
-        raise ValueError(
-            "Desk taps are not clearly louder than typing/room noise. "
-            "Try a different microphone or tap surface, then recalibrate; "
-            "your previous configuration was preserved."
-        )
-    if personalized:
-        slam_peak, threshold, count = fit_personalized_threshold(noise_floor, work_peak, impact_samples, detection)
-        gap = slam_peak - noise_floor
-        print(f"[tabletap] Learned {count} distinct tap examples (weak-tap reference: {slam_peak:.1f} dB)")
-        if margin_db is not None:
-            threshold = max(work_peak + 4.0, noise_floor + 6.0, threshold + margin_db)
-            if threshold >= slam_peak - 2.0:
-                raise ValueError("Requested margin would reject soft taps; previous calibration preserved.")
-    elif margin_db is not None:
-        threshold = max(noise_floor, min(threshold + margin_db, slam_peak + margin_db - 0.5))
-
-    print(f"[tabletap] Noise floor:  {noise_floor:.1f} dB")
-    print(f"[tabletap] Slam peak:    {slam_peak:.1f} dB")
-    print(f"[tabletap] Work peak:    {work_peak:.1f} dB")
-    print(f"[tabletap] Gap:          {gap:.1f} dB")
-    print(f"[tabletap] Threshold:    {threshold:.1f} dB")
-    print(f"[tabletap] Calibration complete.")
-
-    return {
-        "noise_floor_db": round(noise_floor, 1),
-        "work_peak_db": round(work_peak, 1),
-        "slam_peak_db": round(slam_peak, 1),
-        "threshold_db": round(threshold, 1),
+    prompts = {
+        "noise": "Stay quiet.",
+        "work": "Type, speak and click at your normal volume.",
+        "tap": ("Tap in pairs and pause between pairs." if double else
+                "Make at least six separate soft and normal taps." if personalized else
+                "Tap your desk as you normally would."),
+        "verify_work": "Type, speak and click again. Avoid deliberate taps.",
     }
+    guard = CaptureGuard(cfg, config_path)
+    if config_path is not None and load_config(config_path) != cfg:
+        raise ValueError("Configuration changed before calibration; retry")
+    with MicCapture(audio, filt, guard=guard) as mic:
+        def read_phase(phase, seconds):
+            print(prompts.get(phase) or f"Pair {phase.removeprefix('pair_')}/10: tap twice, then pause.", flush=True)
+            if progress is not None:
+                progress(phase, 0, seconds, None)
+            start = time.monotonic()
+            while time.monotonic() - start < seconds:
+                raw, filtered = mic.read_filtered()
+                now = time.monotonic()
+                if progress is not None:
+                    progress(phase, min(now - start, seconds), seconds, rms_db(filtered))
+                yield now, raw, filtered
+
+        if verify_only:
+            verify_live(cfg, identity=guard.identity)
+            if calibration.get("device_key") != guard.identity:
+                raise ValueError("Calibrate this microphone before verifying a saved threshold")
+            levels = snapshot(cfg)
+            validate_calibration(cfg, read_phase, duration)
+            guard.check(force=True)
+            return {**levels, "device_key": guard.identity, "validated": validation_settings(cfg)}
+
+        quiet = [rms_db(filtered) for _, _, filtered in read_phase("noise", duration)]
+        work = [rms_db(filtered) for _, _, filtered in read_phase("work", duration)]
+        if not quiet or not work:
+            raise ValueError("No audio samples received during calibration")
+        noise_floor = float(np.percentile(quiet, 50))
+        work_peak = float(max(work) if personalized else np.percentile(work, 99.5))
+        floor = max(noise_floor + 6, work_peak + 4)
+        samples = []
+        for now, raw, filtered in read_phase("tap", max(7, duration) if double else duration):
+            db = float(rms_db(filtered))
+            broadband = bool(
+                detection.get("broadband_guard", True) and db > floor - 12
+                and rms_db(raw) > noise_floor + 14
+                and is_broadband_noise(raw, audio.get("sample_rate", 44100))
+            )
+            samples.append((now, db, broadband))
+        if not samples:
+            raise ValueError("No audio samples received during tap calibration")
+        slam_peak = float(np.percentile([db for _, db, _ in samples], 98))
+        if personalized or double:
+            trained_peak, trained_limit, _ = fit_personalized_threshold(noise_floor, work_peak, samples, detection)
+            slam_peak = trained_peak
+        gap = slam_peak - noise_floor
+        threshold = (trained_limit if personalized else
+                     max(noise_floor + max(6, gap * .40), work_peak + 4))
+        if margin_db is not None:
+            threshold = max(floor, threshold + margin_db)
+        if gap < 8 or threshold >= slam_peak - 2:
+            raise ValueError("Taps overlap normal work noise. Try a different surface or microphone, then recalibrate.")
+
+        result = {
+            "noise_floor_db": round(noise_floor, 1),
+            "work_peak_db": round(work_peak, 1),
+            "slam_peak_db": round(slam_peak, 1),
+            "threshold_db": round(threshold, 1),
+        }
+        candidate = deepcopy(cfg)
+        candidate.setdefault("detection", {}).update(result)
+        candidate.setdefault("calibration", {})["device_key"] = guard.identity
+        candidate.setdefault("filter", {})["sensitivity_offset_db"] = 0
+        if double:
+            low, high = learn_pair_timing(Recognition(candidate), samples, threshold)
+            result.update(pair_min_ms=low, pair_max_ms=high)
+            candidate["detection"].update(result)
+        validate_calibration(candidate, read_phase, duration)
+        guard.check(force=True)
+        return {**result, "device_key": guard.identity, "validated": validation_settings(candidate)}
 
 
 def auto_calibrate(cfg: dict) -> dict:
     print("[tabletap] Auto-calibrating (first run)...")
     return calibrate(cfg, duration_sec=5)
-

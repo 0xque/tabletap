@@ -7,7 +7,6 @@ import pytest
 
 from tabletap.filter import AdaptiveThreshold, ImpactDetector
 from tabletap.pattern import PatternDetector, TapPattern
-from tabletap.calibrate import calibrate
 
 
 def test_calibrated_floor_does_not_drift_down_after_long_quiet():
@@ -77,64 +76,6 @@ def test_impact_gate_rejects_echo_in_refractory_window():
     assert not gate.feed(-15, -34, 0.29)
     assert not gate.feed(-60, -34, 0.33)
     assert gate.rejected_reason == "echo / too close"
-
-
-def test_calibration_learns_typing_noise_and_sets_floor():
-    # Separate quiet / typing / deliberate-tap contexts. Time advances at
-    # every microphone frame, independently of actual CI wall time.
-    ctx = {"phase": -1, "count": 0, "now": 0.0}
-
-    class FakeMic:
-        def __init__(self, *_a):
-            ctx["phase"] += 1
-            ctx["count"] = 0
-        def __enter__(self):
-            return self
-        def __exit__(self, *_a):
-            return False
-        def read_filtered(self):
-            ctx["now"] += 0.04
-            ctx["count"] += 1
-            return None, np.zeros(1024)
-
-    def level(_):
-        if ctx["phase"] == 0:
-            return -63.0
-        if ctx["phase"] == 1:
-            return -40.0 if ctx["count"] % 3 == 0 else -55.0
-        return -16.0 if ctx["count"] % 3 == 0 else -59.0
-
-    with patch("tabletap.calibrate.MicCapture", FakeMic), \
-         patch("tabletap.calibrate.rms_db", side_effect=level), \
-         patch("tabletap.calibrate.time.monotonic", side_effect=lambda: ctx["now"]), \
-         patch("tabletap.calibrate.time.sleep"):
-        result = calibrate({}, duration_sec=1)
-
-    assert result["work_peak_db"] == -40.0
-    assert result["threshold_db"] >= -36.0
-    assert result["threshold_db"] < result["slam_peak_db"] - 2
-
-
-def test_calibration_fails_closed_when_typing_is_louder_than_taps():
-    ctx = {"phase": -1, "now": 0.0}
-
-    class FakeMic:
-        def __init__(self, *_a):
-            ctx["phase"] += 1
-        def __enter__(self):
-            return self
-        def __exit__(self, *_a):
-            return False
-        def read_filtered(self):
-            ctx["now"] += 0.04
-            return None, np.zeros(1024)
-
-    with patch("tabletap.calibrate.MicCapture", FakeMic), \
-         patch("tabletap.calibrate.rms_db", side_effect=lambda _: [-60, -18, -19][ctx["phase"]]), \
-         patch("tabletap.calibrate.time.monotonic", side_effect=lambda: ctx["now"]), \
-         patch("tabletap.calibrate.time.sleep"):
-        with pytest.raises(ValueError, match="not clearly louder"):
-            calibrate({}, duration_sec=1)
 
 
 def test_broadband_noise_gate_separates_bright_voice_and_low_thump():

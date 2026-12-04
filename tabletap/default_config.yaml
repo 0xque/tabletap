@@ -17,6 +17,7 @@ filter:
 
 # Tap detection and rhythm timing
 detection:
+  gesture_mode: double   # count preserves legacy one-to-four tap timing
   min_gap_ms: 150         # minimum time between taps
   rhythm_window_ms: 800   # window for detecting multi-tap patterns
   enable_four_taps: false # explicitly opt in: 4-tap misreads can interrupt work
@@ -29,76 +30,8 @@ calibration:
   personalized: false # opt in to weak-tap training with strict work-noise floor
   duration_sec: 5  # seconds to sample for auto-calibration
 
-# Actions mapped to tap patterns
-actions:
-  # Rhythm-based actions (backward compatible)
-  single:
-    type: exec
-    value: "spotify"
-  double:
-    type: exec
-    value: "xdg-open https://gmail.com"
-  triple:
-    type: exec
-    value: "xdg-open https://youtube.com"
-  quadruple:
-    type: key
-    value: alt+tab
-  # Category-based actions (numbered 1-N)
-  # Use with: tabletap start --category <name>
-  productivity:
-    1:
-      name: "Email"
-      type: exec
-      value: "xdg-open https://mail.google.com"
-    2:
-      name: "Calendar"
-      type: exec
-      value: "xdg-open https://calendar.google.com"
-    3:
-      name: "Terminal"
-      type: exec
-      value: "alacritty"
-    4:
-      name: "VS Code"
-      type: exec
-      value: "code"
-  
-  multitasking:
-    1:
-      name: "Mission Control"
-      type: key
-      value: "super+s"
-    2:
-      name: "Split Left"
-      type: key
-      value: "super+left"
-    3:
-      name: "Split Right"
-      type: key
-      value: "super+right"
-    4:
-      name: "Full Screen"
-      type: key
-      value: "f11"
-  
-  media:
-    1:
-      name: "Play/Pause"
-      type: key
-      value: "XF86AudioPlay"
-    2:
-      name: "Next Track"
-      type: key
-      value: "XF86AudioNext"
-    3:
-      name: "Previous Track"
-      type: key
-      value: "XF86AudioPrev"
-    4:
-      name: "Volume Up"
-      type: key
-      value: "XF86AudioRaiseVolume"
+# Choose a double-tap action in the TUI. Play/Pause is available as a preset.
+actions: {}
 
 # Feedback and notifications
 feedback:
