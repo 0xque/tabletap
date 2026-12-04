@@ -8,14 +8,19 @@ from .mic import list_input_devices
 FIELDS = ("noise_floor_db", "work_peak_db", "slam_peak_db", "threshold_db")
 
 
-def device_identity(cfg: dict, devices=None) -> str:
-    devices = list_input_devices() if devices is None else devices
-    audio = cfg.get("audio", {})
-    filt = cfg.get("filter", {})
-    index = audio.get("device_index")
+def input_device(cfg: dict, devices):
+    index = cfg.get("audio", {}).get("device_index")
     chosen = next((d for d in devices if (d["default"] if index is None else d["index"] == index)), None)
     if chosen is None:
         raise ValueError("Selected microphone is unavailable")
+    return chosen
+
+
+def device_identity(cfg: dict, devices=None) -> str:
+    devices = list_input_devices() if devices is None else devices
+    chosen = input_device(cfg, devices)
+    audio = cfg.get("audio", {})
+    filt = cfg.get("filter", {})
     descriptor = [chosen["name"], chosen["channels"], chosen["sample_rate"]]
     same = [d for d in devices if [d["name"], d["channels"], d["sample_rate"]] == descriptor]
     # Identical names cannot reliably identify distinct microphones.
@@ -44,6 +49,8 @@ def remember(cfg: dict, identity: str):
     cal = cfg.setdefault("calibration", {})
     name = profile_name(cal.get("active_name", "default"))
     entry = {"levels": snapshot(cfg), "offset": float(cfg.get("filter", {}).get("sensitivity_offset_db", 0))}
+    entry["timing"] = {key: cfg["detection"][key] for key in ("pair_min_ms", "pair_max_ms") if key in cfg["detection"]}
+    entry["validated"] = cal.get("validated")
     cal.setdefault("profiles", {}).setdefault(name, {})[identity] = entry
     cal.update(active_name=name, device_key=identity, required=False)
 
@@ -53,21 +60,47 @@ def select(cfg: dict, identity: str, name: str):
     cal = cfg.setdefault("calibration", {})
     entry = cal.get("profiles", {}).get(name, {}).get(identity)
     det = cfg.setdefault("detection", {})
-    for key in FIELDS:
+    for key in (*FIELDS, "pair_min_ms", "pair_max_ms"):
         det.pop(key, None)
     if entry is not None:
         det.update(entry["levels"])
+        det.update(entry.get("timing", {}))
     cfg.setdefault("filter", {})["sensitivity_offset_db"] = entry.get("offset", 0) if entry else 0
-    cal.update(active_name=name, device_key=identity, required=entry is None)
+    cal.update(active_name=name, device_key=identity, required=entry is None,
+               validated=entry.get("validated") if entry else None)
     return entry is not None
 
 
-def verify_live(cfg: dict):
+def verify_live(cfg: dict, *, identity=None, require_fresh=False):
     cal = cfg.get("calibration", {})
     if cal.get("required"):
         raise ValueError("This microphone/desk profile needs calibration before live actions")
-    if cal.get("device_key") and device_identity(cfg) != cal["device_key"]:
+    if cal.get("device_key") and (identity if identity is not None else device_identity(cfg)) != cal["device_key"]:
         raise ValueError("Microphone or audio settings changed; recalibrate or select a matching profile")
+    if require_fresh:
+        if not cal.get("device_key") or cal.get("validated") != validation_settings(cfg):
+            raise ValueError("This microphone/desk profile needs calibration before live actions")
+
+
+def validation_settings(cfg: dict) -> str:
+    from .config import gesture_mode
+    detection = cfg.get("detection", {})
+    filt = cfg.get("filter", {})
+    settings = [
+        gesture_mode(cfg),
+        {key: float(detection[key]) for key in FIELDS if key in detection},
+        {key: detection.get(key, default) for key, default in (
+            ("pair_min_ms", 150), ("pair_max_ms", 450),
+            ("min_gap_ms", 150), ("rhythm_window_ms", 800), ("broadband_guard", True),
+            ("max_impact_ms", 220), ("min_attack_db", 7.0),
+        )},
+        {key: filt.get(key, default) for key, default in (
+            ("noise_alpha", .05), ("peak_alpha", .1), ("snr_gate_db", 6),
+        )},
+        float(filt.get("sensitivity_offset_db", 0)),
+    ]
+    return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+
 
 
 def add_feedback(cfg: dict, label: str, db: float, accepted: bool):

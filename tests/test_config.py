@@ -91,3 +91,29 @@ def test_save_calibration_creates_detection_section(tmp_path):
     
     assert "detection" in loaded
     assert "noise_floor_db" in loaded["detection"]
+
+
+def test_validated_profile_saves_and_invalidates_without_touching_action(tmp_path):
+    from unittest.mock import patch
+
+    from tabletap.acoustic_profiles import verify_live, validation_settings
+    from tabletap.config import invalidate_calibration
+
+    path = tmp_path / "config.yaml"
+    path.write_text("detection: {gesture_mode: double}\nactions:\n  double: {value: play} # keep\n")
+    cfg = load_config(path)
+    fitted = {"noise_floor_db": -65.0, "work_peak_db": -54.0, "slam_peak_db": -15.0,
+              "threshold_db": -44.0, "pair_min_ms": 125, "pair_max_ms": 320}
+    candidate = {"detection": {**cfg["detection"], **fitted}}
+    fitted["validated"] = validation_settings(candidate)
+    with patch("tabletap.acoustic_profiles.device_identity", return_value="test-mic"):
+        save_calibration(cfg, fitted, path, identity="test-mic")
+        verify_live(load_config(path), identity="test-mic", require_fresh=True)
+        invalidate_calibration(path)
+        saved = load_config(path)
+        assert saved["actions"]["double"]["value"] == "play"
+        assert "# keep" in path.read_text()
+        assert saved["detection"]["pair_min_ms"] == 125
+        assert "validated" not in saved["calibration"]["profiles"]["default"]["test-mic"]
+        with pytest.raises(ValueError, match="needs calibration"):
+            verify_live(saved, identity="test-mic", require_fresh=True)

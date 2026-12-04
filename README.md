@@ -60,12 +60,13 @@ tabletap tui --demo
 
 ### First-time setup
 
-1. Run `.venv/bin/tabletap` and press **c**. Phase 1: stay quiet; phase 2: **type and click normally**; phase 3: tap the desk 5–10 times. This teaches the microphone what must *not* trigger shortcuts.
-2. Press **Space** to start in **safe preview mode**. Taps will be recognized without launching anything.
-3. Select actions with **2**, and switch action profiles with **p**. `Enter` edits the selected action, `t` changes its type.
-4. After a clean work-noise audit, press **v**, then **y** within 4 seconds to arm live actions for up to 10 minutes. Press **x** or **Esc** to panic-stop.
+1. Run `.venv/bin/tabletap`. Press **m** on Home to choose a microphone.
+2. Press **c**. Stay quiet, then type, speak and click normally, then tap in pairs with a pause between pairs. Follow the prompts for ten fresh pairs and another short interval of normal work. Calibration saves only after that check succeeds.
+3. Press **a** on Home to choose an action. New configurations start with double tap and an empty action mapping. Media Play/Pause is an optional Action Builder preset.
+4. Press **Space** to start safe preview. Test your double tap and work normally for a while. Preview shows which action would run.
+5. When the microphone is verified, press **v**, then **y** within four seconds, to arm for up to ten minutes. Press **x** or **Esc** to stop.
 
-You can change the microphone on Settings (**4**) using **m**. Use `.venv/bin/tabletap devices` to list input devices. All action and sensitivity edits preserve YAML comments, write a `config.yaml.bak` backup, and restart the listener if needed.
+If calibration reports overlap, try a firmer tap surface or move the microphone away from the keyboard. To retry a quiet microphone check, stop preview and start it again.
 
 ### Keyboard controls
 
@@ -73,14 +74,15 @@ You can change the microphone on Settings (**4**) using **m**. Use `.venv/bin/ta
 | --- | --- |
 | `1`–`5`, `Tab`, `←`/`→` | Switch Home, Actions, Calibrate, Settings, Activity |
 | `Space` | Start/stop the listener (preview-only by default) |
-| `p` | Cycle default, productivity, media and other configured profiles |
+| `p` | Cycle configured action profiles |
 | `v`, then `y` | Request then confirm live actions; expires after 10 minutes |
 | `x`, `Esc` | Panic-stop microphone listener and disarm action execution |
 | `c` | Calibrate (quiet → normal work → desk taps); Esc cancels |
 | `j`/`k`, `Enter` | Select/edit a mapped action on Actions |
 | `t` | Cycle action type: exec, key, script |
 | `m` | Cycle microphone inputs on Settings |
-| `f` | Enable/disable four-tap detection on Settings (off by default) |
+| `d` in Settings | Switch between double tap and legacy counts. Recalibrate after switching. |
+| `f` in Settings | Enable or disable four taps in legacy count mode. |
 | `+`/`-` | Tune sensitivity on Settings |
 | `/` | Command palette, e.g. `/start`, `/stop`, `/arm`, `/confirm`, `/safe`, `/panic`, `/profile media` |
 | `?`, `q` | Help, quit |
@@ -104,7 +106,7 @@ Turn your desk into a button pad using the laptop's built-in microphone. Tap the
 
 ## How it works
 
-tabletap listens to your mic, filters out noise with a bandpass filter (50-800Hz), and detects percussive impacts using adaptive thresholds. Detected taps are classified by rhythm (single/double/triple/quadruple). Events are mapped to keyboard shortcuts, app launches, or custom scripts.
+tabletap listens to your mic, filters out noise with a bandpass filter (50-800Hz), and detects percussive impacts using adaptive thresholds. Double-tap mode recognizes a pair as soon as it accepts the second impact. Legacy count mode recognizes one to four taps. Events are mapped to keyboard shortcuts, app launches, or custom scripts.
 
 No extra hardware needed. Just your laptop mic and a hard desk surface.
 
@@ -123,10 +125,9 @@ systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS
 systemctl --user enable --now tabletap.service
 ```
 
-The service starts in **safe preview** by default. Open the TUI to attach to
-that listener, see its status and explicitly authorize actions. Use
-`tabletap service install --live` only if you deliberately want persistent
-live actions after a clean calibration and work-noise audit.
+The service starts in **safe preview**. Open the TUI to authorize actions or use
+`tabletap control arm --seconds 600` after preview reports a verified microphone.
+Existing units that use `tabletap start` also start in preview.
 To retire it, run `systemctl --user disable --now tabletap.service`, then
 `.venv/bin/tabletap service uninstall` and
 `systemctl --user daemon-reload`. The obsolete checked-in
@@ -141,18 +142,19 @@ has been replaced by this portable installer.
 .venv/bin/tabletap start         # start listening (headless)
 ```
 
-The interactive TUI starts in a safe stopped state or attaches to the existing service. Press `c` for guided calibration. Headless live listening requires saved calibration; use `tabletap start --preview` to listen without execution.
+The interactive TUI starts in a safe stopped state or attaches to the existing service. Press `c` for guided calibration. The headless listener starts in preview and requires explicit time-limited authorization.
 
 ## Commands
 
 | Command | Description |
 |---------|-------------|
-| `tabletap start` | Start live headless listener using existing calibration |
+| `tabletap start` | Start safe headless preview |
 | `tabletap start --preview` | Start safe headless preview |
 | `tabletap control status` | Inspect background service state |
 | `tabletap start --category productivity` | Start with a specific action category |
 | `tabletap calibrate` | Recalibrate noise floor and slam threshold |
-| `tabletap calibrate --no-save` | Dry-run calibration without saving |
+| `tabletap calibrate --no-save` | Run calibration without saving |
+| `tabletap calibrate --verify-only` | Check the saved threshold and timing against ten fresh pairs and normal work |
 | `tabletap monitor` | Watch mic levels and spikes in real-time |
 | `tabletap test -d 15` | Dry-run mode: detect taps for 15s, no actions executed |
 | `tabletap status` | Show current config |
@@ -162,15 +164,13 @@ The interactive TUI starts in a safe stopped state or attaches to the existing s
 | `tabletap audit -d 60 --json` | Local, machine-readable audit summary |
 | `tabletap service install` | Generate an optional headless systemd user unit using the active Python interpreter |
 | `tabletap doctor` | Validate installation, microphone and shortcut tools |
+| `tabletap replay --config CONFIG --manifest MANIFEST` | Compare detection on local WAVs using a no-op action sink |
 
-## Tap patterns
+## Tap patterns and migration
 
-| Pattern | Trigger | Default action |
-|---------|---------|----------------|
-| Single tap | 1 tap within 800ms | Launch Spotify |
-| Double tap | 2 taps within 800ms | Open Gmail |
-| Triple tap | 3 taps within 800ms | Open YouTube |
-| Four taps | 4 taps within 800ms | **Disabled by default** (opt in with Settings `f`; existing Alt+Tab mapping is not armed) |
+Existing configurations without `detection.gesture_mode` keep legacy count recognition and every saved mapping. In Settings, press **d** to opt into double tap, or set `detection.gesture_mode: double` yourself. Check the existing double-tap action before testing in preview. The mode change leaves each action in its original slot. To return to counts, select `count` and recalibrate. The legacy window remains 800 ms by default and four-tap recognition requires opting in.
+
+Double-tap mode uses the measured pair timing for the selected desk and microphone. Before calibration, preview uses an interval of 150–450 ms. Once a pair is recognized, wait for quiet before starting another pair.
 
 ## Configuration
 
@@ -193,22 +193,14 @@ filter:
   snr_gate_db: 6.0
 
 detection:
+  gesture_mode: double
   min_gap_ms: 150
   rhythm_window_ms: 800
   enable_four_taps: false
   min_attack_db: 7.0
   max_impact_ms: 220
 
-actions:
-  single:
-    type: exec
-    value: "spotify"
-  double:
-    type: exec
-    value: "xdg-open https://gmail.com"
-  triple:
-    type: exec
-    value: "xdg-open https://youtube.com"
+actions: {}
 
 feedback:
   notifications: true
@@ -316,18 +308,7 @@ hits in a typing burst are discarded, not incorrectly treated as four taps.
 **Four-tap actions are disabled by default**, including for existing configs:
 press `4` → `f` only if you intentionally want to enable them.
 
-Calibration now learns the sound of your normal typing and mouse clicks as
-negative examples:
-
-1. Press `c` in the interactive TUI; keep the room quiet for phase 1.
-2. In phase 2, **type at your usual speed and click your mouse**, as you
-   actually do while working. Do not tap the desk in this phase.
-3. In phase 3, stop typing and make 5–10 deliberate table taps near your laptop.
-4. Press `Space` to listen in safe preview. Test normal work for at least
-   30 seconds, inspect the Activity tab and the rejected noise count.
-5. If actual taps are missed, lower the sensitivity offset in Settings (`-`);
-   if you still get accidental taps, raise it with `+` or recalibrate.
-   Never enable live actions until the preview is reliable.
+Calibration uses your ordinary typing, clicking and speaking to set a work-noise floor. The saved profile also needs ten fresh pairs and a separate interval of normal work to qualify for live actions. After changing the threshold or sensitivity, use `tabletap calibrate --verify-only` to check the saved settings without refitting.
 
 The saved minimum threshold remains in effect as ambient noise changes.
 If your keyboard is as loud as the desk taps, calibration will say it
@@ -339,7 +320,7 @@ when the source sounds are physically indistinguishable.
 added without deleting comments, and the previous file is saved to
 `~/.config/tabletap/config.yaml.bak`.
 
-## Work-noise audit: prove that normal typing stays quiet
+## Observe normal-work noise
 
 Before arming any shortcuts, you can test false positives **without ever
 executing an action**:
@@ -389,10 +370,7 @@ also disarms live mode. Authorization is **never saved** between launches.
 From the command palette: `/arm` then `/confirm`, `/safe` to
 switch to preview, and `/panic` to stop microphone listening.
 
-**Scope:** This guard is for the interactive TUI. Explicitly enabling
-`tabletap start` or the systemd service explicitly installed with `--live`
-runs commands without TUI arming; don't enable that service until your
-work-noise audit is clean.
+A suspend/resume, capture interruption, observed microphone change, or configuration edit revokes the current authorization. The listener checks the capture identity and a short quiet interval before it can be armed again. If it cannot verify the profile, it stays in preview or reports that the microphone is unavailable. Starting a service, reopening a stream, and passing verification leave actions disarmed.
 
 The 10-minute limit is enforced twice: by the TUI countdown **and**
 independently inside the Python action-capable audio bridge. A frozen terminal
@@ -450,8 +428,6 @@ cancels. Saving or opening the builder disarms live actions. In demo mode
 the builder is read-only and cannot save changes. The palette command
 `/builder` opens the builder for the selected action.
 
-The default three-tap map and hardware detection remain unchanged.
-
 ### Sequential workflows
 
 Choose **workflow** in the Action Builder, select Steps and press Enter. Add with A, delete with D, select with J/K, reorder with Ctrl+arrow, change type with left/right, choose a preset with P and edit the selected step with Enter. S applies the draft, then S in Action Builder saves atomically. Each step is an existing key, exec, script or builtin action, or a wait in milliseconds. The entire sequence is validated before the first step runs. A failed step stops the rest; a second concurrent workflow is refused. Stopping/disarming the listener or expiration cancels further steps, including waits. Commands already spawned are not undone; exec/script steps launch rather than wait for child exit. Other gestures may still execute independently. Maximum 20 steps, 10 seconds per wait, and 30 seconds total wait.
@@ -478,9 +454,9 @@ In Settings press **g** to select Personalized, then **c** to calibrate again. D
 
 ### Desk profiles and feedback
 
-Use `/acoustic use desk-name` in the TUI (or `tabletap acoustic use desk-name` in a stopped session), then calibrate. Each named desk stores separate settings for each microphone identity and capture/filter configuration. Switching microphones in Settings loads the matching profile or requires new calibration before live actions. Unplugged/changed devices must be recalibrated; identical device names may not be distinguishable.
+Use `/acoustic use desk-name` in the TUI (or `tabletap acoustic use desk-name` in a stopped session), then calibrate. Each named desk stores separate settings for each microphone identity and capture/filter configuration. Switching microphones in Settings loads the matching profile or requires new calibration before live actions. A matching saved profile must pass the quiet check again. Calibrate if the profile does not match. Identical devices and routing changes hidden by the audio backend still need real-device validation.
 
-In safe preview, open Activity and label the latest confirmed impact or possible missed tap with **T** (intentional tap) or **N** (noise). This saves only its level and label, stops listening, and does not change detection. Repeat to collect at least three missed taps or three false detections. Use `/acoustic propose` to inspect a bounded threshold adjustment and `/acoustic apply` to save it; the previous threshold is recoverable via `/acoustic rollback`. Test in preview and repeat the work-noise audit. Ambiguous labels are rejected rather than lowering the work-noise floor. No raw audio is saved. This is threshold feedback, not a source-separating speech model.
+In safe preview, open Activity and label the latest confirmed impact or possible missed tap with **T** (intentional tap) or **N** (noise). This saves only its level and label, stops listening, and does not change detection. Repeat to collect at least three missed taps or three false detections. Use `/acoustic propose` to inspect a bounded threshold adjustment and `/acoustic apply` to save it; the previous threshold is recoverable via `/acoustic rollback`. Run `tabletap calibrate --verify-only`, then test in preview. Ambiguous labels are rejected rather than lowering the work-noise floor. No raw audio is saved. This is threshold feedback, not a source-separating speech model.
 
 ### Desktop actions
 
@@ -488,7 +464,8 @@ Built-ins cover media, audio, brightness, notifications, session locking and des
 
 ### Shared background listener and local control
 
-`tabletap start --preview` runs the same recognition engine as the TUI and exposes a private Unix socket. The generated systemd service starts in safe preview by default; reinstall it using `tabletap service install --live` only when you explicitly want persistent, calibrated live actions. Use `tabletap control status`, `watch`, `safe`, `arm --seconds 600`, `reload --category media` or `stop`. Reload always disarms; live expiry returns to preview. The control protocol accepts only these commands and no arbitrary action data. Slow subscribers are disconnected without blocking audio. The old independent daemon loop was removed. Initial live mode now requires calibration, rather than auto-calibrating in an unattended background session.
+`tabletap start` runs the same recognition engine as the TUI and exposes a private Unix socket. Use `tabletap control status`, `watch`, `safe`, `arm --seconds 600`, `reload --category media` or `stop`. Reload disarms. Authorization expires into preview. The control socket accepts a fixed set of control commands and disconnects slow subscribers.
+
 
 The TUI automatically attaches to a running background service, shows its actual preview/live state, and uses IPC to disarm, authorize, change profiles, and reload config. It does not start a second microphone stream. Opening or quitting the TUI does not implicitly enable actions; if it armed the attached service, quitting requests safe mode. Space, X or /stop stop the attached listener, not just its dashboard. Calibration and acoustic profile changes require exclusive microphone access and stop the service first; restart it when ready. Services using a custom config path can be monitored but not edited using the default-config TUI.
 
@@ -517,3 +494,8 @@ supported platform; desktop actions require their local tools.
 ### Upgrading older configurations
 
 Existing YAML is not rewritten automatically. Old hold mappings and hold settings are ignored; remap those actions to tap counts if needed. Removed application-specific built-in IDs and non-sequential workflow steps fail validation instead of executing; replace them with generic commands, shortcuts or scripts.
+
+
+## Detector replay and release validation
+
+Developer replay uses explicit local WAV fixtures and sends mapped events to a no-op sink. Real-hardware recall, false actions per hour, latency, listener resource use, setup time, and lifecycle targets are unmeasured. See the [offline replay protocol](docs/DETECTOR_REPLAY.md) and [release verification checklist](docs/RELEASE_CHECKLIST.md).

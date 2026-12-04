@@ -7,20 +7,23 @@ from __future__ import annotations
 
 import json
 import logging
+from queue import Full, Queue
 import threading
 import signal
 import sys
 import time
+from pathlib import Path
+
+import numpy as np
 
 import yaml
 
 from .action import ActionRunner
-from .acoustic_profiles import verify_live, device_identity
-from .config import init_config, load_config, DEFAULT_PATHS
-from .filter import AdaptiveThreshold, ImpactDetector, is_broadband_noise, effective_threshold
+from .acoustic_profiles import verify_live
+from .config import init_config, load_config
 from .lock import PIDLock
-from .mic import MicCapture, MicDisconnected, rms_db
-from .pattern import PatternDetector
+from .mic import CaptureChanged, CaptureGuard, MicCapture, MicDisconnected, rms_db
+from .recognition import Recognition
 
 log = logging.getLogger(__name__)
 _emit_lock = threading.Lock()
@@ -41,6 +44,44 @@ def emit(kind: str, **fields) -> None:
         sys.stdout.flush()
 
 
+
+def stream_bridge(**options):
+    """Keep a slow JSONL consumer off the capture and action threads."""
+    pending = Queue(maxsize=256)
+    failed = threading.Event()
+
+    def write_events():
+        try:
+            while (item := pending.get()) is not None:
+                kind, fields = item
+                emit(kind, **fields)
+        except OSError:
+            failed.set()
+
+    def publish(kind, **fields):
+        if failed.is_set():
+            raise OSError("Bridge output is closed")
+        try:
+            pending.put_nowait((kind, fields))
+        except Full as exc:
+            raise OSError("Bridge output is stalled") from exc
+
+    writer = threading.Thread(target=write_events, daemon=True, name="bridge-output")
+    writer.start()
+    try:
+        return run_bridge(event_sink=publish, **options)
+    except OSError:
+        return 1
+    finally:
+        try:
+            pending.put(None, timeout=.25)
+            writer.join(timeout=.25)
+        except Full:
+            pass
+
+CAPTURE_CHANGED = 4
+
+
 def run_bridge(config_path=None, category=None, dry_run=False, live_seconds=None, *, control=None, held_lock=None, event_sink=None, duration=None) -> int:
     """Listen continuously, report live levels/gestures, and execute mapped actions.
 
@@ -53,63 +94,31 @@ def run_bridge(config_path=None, category=None, dry_run=False, live_seconds=None
             emit(kind, **fields)
         else:
             control.publish(kind, **fields)
-            if kind in ("error", "gesture", "action_result", "ready", "live_expired"):
+            if kind in ("error", "gesture", "action_result", "ready", "live_expired", "capture_changed"):
                 log.info("%s: %s", kind, fields)
     try:
         if config_path is None:
-            init_config()
+            config_path = init_config()
+        config_path = Path(config_path)
         cfg = load_config(config_path)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         report("error", message=f"Cannot load TableTap config: {exc}")
         return 2
-    if duration is not None and (not dry_run or not 0 < duration <= 600):
+    if duration is not None and (live_seconds is not None or not 0 < duration <= 600):
         report("error", message="Preview duration must be between 0 and 600 seconds")
         return 2
     if live_seconds is not None:
         if dry_run or not 0 < live_seconds <= 600:
             report("error", message="A live authorization must be between 0 and 600 seconds, and cannot be used with --dry-run")
             return 2
-    if not dry_run:
-        try:
-            if control is not None and not all(cfg.get("detection", {}).get(k) is not None for k in ("threshold_db", "noise_floor_db", "slam_peak_db")):
-                raise ValueError("Calibrate before arming the background listener")
-            verify_live(cfg)
-        except (OSError, ValueError, RuntimeError) as exc:
-            report("error", message=str(exc))
-            return 2
+    dry_run = dry_run or live_seconds is None
     audio = cfg.get("audio", {})
     filter_cfg = cfg.get("filter", {})
     detection = cfg.get("detection", {})
-    sensitivity_offset = float(filter_cfg.get("sensitivity_offset_db", 0.0))
-    managed = bool(cfg.get("calibration", {}).get("device_key"))
-    def limit_db():
-        return effective_threshold(threshold.threshold_db, sensitivity_offset, detection, managed)
-
     if category is not None and category not in cfg.get("actions", {}):
         report("error", message=f"Unknown category: {category}")
         return 2
-
-    threshold = AdaptiveThreshold(
-        initial_threshold_db=detection.get("threshold_db", -30),
-        noise_alpha=filter_cfg.get("noise_alpha", 0.05),
-        peak_alpha=filter_cfg.get("peak_alpha", 0.1),
-        snr_gate_db=filter_cfg.get("snr_gate_db", 6.0),
-        use_calibrated_floor=managed,
-    )
-    noise = detection.get("noise_floor_db")
-    peak = detection.get("slam_peak_db")
-    if noise is not None and peak is not None:
-        threshold.set_from_calibration(noise, peak, detection.get('threshold_db'))
-
-    pattern = PatternDetector(
-        min_gap_ms=detection.get("min_gap_ms", 150),
-        rhythm_window_ms=detection.get("rhythm_window_ms", 800),
-    )
-    impact = ImpactDetector(
-        min_gap_ms=detection.get("min_gap_ms", 150),
-        max_width_ms=detection.get("max_impact_ms", 220),
-        min_attack_db=detection.get("min_attack_db", 7.0),
-    )
+    recognition = Recognition(cfg)
     runner = ActionRunner(
         cfg.get("actions", {}),
         category=category,
@@ -139,7 +148,7 @@ def run_bridge(config_path=None, category=None, dry_run=False, live_seconds=None
     previous_hup = signal.signal(signal.SIGHUP, lambda *_: control.signal_reload()) if control is not None else None
 
     def handle(event):
-        if event is None or (control is not None and control.interrupted.is_set()):
+        if event is None or not running or (control is not None and control.interrupted.is_set()):
             return
         key = event.key()
         if key == "quadruple" and not detection.get("enable_four_taps", False):
@@ -148,66 +157,88 @@ def run_bridge(config_path=None, category=None, dry_run=False, live_seconds=None
         action = runner._get_action(key)
         name = action.get("name") or action.get("value") if action else "unmapped"
         executable = isinstance(action, dict) and bool(str(action.get("value", "")).strip())
-        report("gesture", pattern=key, action=name, dispatched=executable and not dry_run)
-        if executable and not dry_run:
-            runner.run(key)
+        queued = executable and not dry_run and runner.run(key, recognized_at=event.timestamp) is not None
+        report("gesture", pattern=key, action=name, dispatched=queued,
+               recognized_at=event.timestamp, **recognition.last_impact)
 
     try:
-        with MicCapture(audio, filter_cfg) as mic:
+        guard = CaptureGuard(cfg, config_path)
+        if load_config(config_path) != cfg:
+            raise CaptureChanged("Configuration changed while opening the microphone")
+        runner.authorization = guard.check
+        runner.on_dispatch = lambda key, now, recognized_at: report(
+            "dispatch", pattern=key, dispatched_at=now, recognized_at=recognized_at,
+        )
+        deadline = time.monotonic() + live_seconds if live_seconds is not None else None
+        runner.deadline = deadline
+        verified = False
+        verification_error = None
+        try:
+            verify_live(cfg, identity=guard.identity, require_fresh=True)
+        except ValueError as exc:
+            verification_error = str(exc)
+        if verification_error is not None and not dry_run:
+            report("error", message=verification_error)
+            return 2
+        with MicCapture(audio, filter_cfg, guard=guard) as mic:
+            if verification_error is None:
+                verified = verify_capture(mic, recognition.limit_db(), control)
+                if not verified:
+                    verification_error = "Microphone did not pass the quiet check. Quiet the desk or recalibrate."
+            if control is not None and control.interrupted.is_set():
+                return 0
+            if not running:
+                return 0
+            if deadline is not None and time.monotonic() >= deadline:
+                report("live_expired", message="Live action authorization expired")
+                return 0
+            if not dry_run and not verified:
+                report("error", message=verification_error)
+                return 2
             report(
                 "ready", category=category or "default",
-                dry_run=dry_run, threshold_db=round(limit_db(), 1),
-                **({"config_path":str(__import__("pathlib").Path(config_path or DEFAULT_PATHS[0]).absolute())} if control is not None else {}),
+                dry_run=dry_run, threshold_db=round(recognition.limit_db(), 1),
+                verified=verified, message=verification_error,
+                **({"config_path": str(config_path.absolute())} if control is not None else {}),
             )
             last_level_at = 0.0
-            deadline = time.monotonic() + live_seconds if live_seconds is not None else None
-            runner.deadline = deadline
             preview_end = time.monotonic() + duration if duration is not None else None
             while running and not (control is not None and control.interrupted.is_set()):
-                # Enforced inside the Python action-capable process, even if
-                # the terminal UI freezes or its timer never gets CPU time.
                 if preview_end is not None and time.monotonic() >= preview_end:
                     break
                 if deadline is not None and time.monotonic() >= deadline:
+                    runner.cancel()
                     report("live_expired", message="Live action authorization expired")
                     break
                 raw, filtered = mic.read_filtered()
                 if control is not None and control.interrupted.is_set():
                     break
-                db = float(rms_db(filtered))
                 now = time.monotonic()
-                limit = limit_db()
-                spike = bool(db > limit)
-                broadband = bool(
-                    detection.get("broadband_guard", True)
-                    and db > limit - 12.0
-                    and rms_db(raw) > threshold.noise_floor_db + 14.0
-                    and is_broadband_noise(raw, audio.get("sample_rate", 44100))
+                db, limit, spike, event = recognition.feed(
+                    raw, filtered, now, captured_at=getattr(mic, "read_completed_at", now),
                 )
-                if broadband:
-                    pattern.reset()
-                # Feed the energy derivative on *every* chunk. Skipping silence
-                # otherwise leaves the onset detector with stale energy.
-                confirmed = impact.feed(db, limit, now, broadband=broadband)
-                if confirmed:
-                    if dry_run and impact.confirmed_peak is not None:
-                        report("impact_sample", db=round(impact.confirmed_peak, 1), accepted=True)
-                    pattern.feed()
+                impact = recognition.impact
+                if impact.confirmed_peak is not None:
+                    report("impact_sample", db=round(impact.confirmed_peak, 1), accepted=True,
+                           **recognition.last_impact)
                 if impact.rejected_reason and impact.rejected_reason != "echo / too close":
                     report("rejected", reason=impact.rejected_reason,
-                         db=round(db, 1), threshold_db=round(limit, 1))
+                           db=round(db, 1), threshold_db=round(limit, 1))
                 if impact.near_miss is not None:
                     report("near_miss", **impact.near_miss)
-                threshold.update(db, spike)
-                handle(pattern.check_window_timeout())
+                handle(event)
                 if now - last_level_at >= 0.1:
                     report(
                         "level", db=round(db, 1),
-                        threshold_db=round(limit_db(), 1),
+                        threshold_db=round(recognition.limit_db(), 1),
                         spike=spike,
                     )
                     last_level_at = now
-    except (MicDisconnected, OSError, ImportError) as exc:
+    except CaptureChanged as exc:
+        runner.cancel()
+        report("capture_changed", message=f"{exc}. Live actions revoked. Verify in preview and arm again.")
+        return CAPTURE_CHANGED
+    except (MicDisconnected, OSError, ImportError, ValueError, RuntimeError) as exc:
         report("error", message=str(exc))
         return 1
     except Exception as exc:
@@ -215,6 +246,7 @@ def run_bridge(config_path=None, category=None, dry_run=False, live_seconds=None
         report("error", message=str(exc))
         return 1
     finally:
+        runner.cancel()
         runner.shutdown()
         if control is not None:
             control.set_runner(None)
@@ -229,16 +261,30 @@ def run_bridge(config_path=None, category=None, dry_run=False, live_seconds=None
     return 0
 
 
+def verify_capture(mic, limit, control):
+    """Check one second of fresh frames against the calibrated quiet margin."""
+    remaining = mic.sample_rate
+    has_signal = False
+    while remaining > 0:
+        if control is not None and control.interrupted.is_set():
+            return False
+        raw, filtered = mic.read_filtered()
+        if not len(raw) or not np.isfinite(filtered).all() or rms_db(filtered) >= limit:
+            return False
+        has_signal |= bool(np.any(raw))
+        remaining -= len(raw)
+    return has_signal
+
 def run_calibration(config_path=None) -> int:
     """Calibrate through machine-readable progress events for the TUI."""
     from contextlib import redirect_stdout
     from .calibrate import calibrate
-    from .config import save_calibration
+    from .config import invalidate_calibration, save_calibration
 
     output = sys.stdout
     try:
         if config_path is None:
-            init_config()
+            config_path = init_config()
         cfg = load_config(config_path)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         print(json.dumps({"type": "error", "message": f"Cannot load TableTap config: {exc}"}), file=output, flush=True)
@@ -267,10 +313,12 @@ def run_calibration(config_path=None) -> int:
     try:
         # calibrate() includes human-readable prompts for the old CLI. Keep
         # them on stderr so stdout remains a JSONL-only protocol for OpenTUI.
-        identity = device_identity(cfg)
+        if cfg.get("calibration", {}).get("validated"):
+            invalidate_calibration(config_path)
+            cfg = load_config(config_path)
         with redirect_stdout(sys.stderr):
-            result = calibrate(cfg, progress=progress)
-        save_calibration(cfg, result, config_path, identity=identity)
+            result = calibrate(cfg, progress=progress, config_path=config_path)
+        save_calibration(cfg, result, config_path, identity=result["device_key"])
         print(json.dumps({"type": "calibration_done", **result}),
               file=output, flush=True)
         return 0

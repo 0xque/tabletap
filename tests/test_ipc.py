@@ -10,7 +10,7 @@ def test_private_socket_status_and_bounded_authorization(tmp_path):
     path = tmp_path / "engine.sock"
     with ControlHub(path) as hub:
         assert path.stat().st_mode & 0o077 == 0
-        hub.publish("ready", dry_run=True, category="default", threshold_db=-30)
+        hub.publish("ready", dry_run=True, category="default", threshold_db=-30, verified=True)
         assert control_request({"command":"status"}, path)["state"]["dry_run"]
         assert "error" in control_request({"command":"arm","seconds":601}, path)
         assert "error" in control_request({"command":"run","value":"arbitrary"}, path)
@@ -26,7 +26,7 @@ def test_private_socket_status_and_bounded_authorization(tmp_path):
 def test_watch_has_ready_snapshot_and_live_events(tmp_path):
     path = tmp_path / "engine.sock"
     with ControlHub(path) as hub:
-        hub.publish("ready", dry_run=True, category="default", threshold_db=-30)
+        hub.publish("ready", dry_run=True, category="default", threshold_db=-30, verified=True)
         events = watch_events(path)
         try:
             import json
@@ -42,7 +42,7 @@ def test_service_expiry_returns_to_preview_and_stop(tmp_path):
     calls = []
     def fake_bridge(config, category, dry_run, seconds, *, control, held_lock):
         calls.append((dry_run, seconds))
-        control.publish("ready", dry_run=dry_run, category="default", threshold_db=-30)
+        control.publish("ready", dry_run=dry_run, category="default", threshold_db=-30, verified=True)
         if len(calls) == 1:
             control.request({"command":"arm","seconds":2})
         elif len(calls) == 3:
@@ -56,7 +56,7 @@ def test_service_expiry_returns_to_preview_and_stop(tmp_path):
 
 def test_reload_supersedes_pending_arm_and_stop_cannot_be_overridden(tmp_path):
     with ControlHub(tmp_path / "engine.sock") as hub:
-        hub.publish("ready",dry_run=True,category="default",threshold_db=-30)
+        hub.publish("ready",dry_run=True,category="default",threshold_db=-30, verified=True)
         assert hub.request({"command":"arm","seconds":10})["accepted"]
         assert hub.request({"command":"reload","category":"media"})["accepted"]
         assert hub.request({"command":"stop"})["accepted"]
@@ -66,10 +66,10 @@ def test_reload_supersedes_pending_arm_and_stop_cannot_be_overridden(tmp_path):
 
 def test_transition_snapshot_cannot_be_replaced_by_stale_ready(tmp_path):
     hub = ControlHub(tmp_path / "engine.sock")
-    hub.publish("ready", dry_run=True, category="default", threshold_db=-30)
+    hub.publish("ready", dry_run=True, category="default", threshold_db=-30, verified=True)
     assert hub.request({"command":"arm","seconds":5})["accepted"]
-    hub.publish("ready", dry_run=True, category="default", threshold_db=-30)
+    hub.publish("ready", dry_run=True, category="default", threshold_db=-30, verified=True)
     assert hub.request({"command":"status"})["state"]["type"] == "transition"
     hub.take_request()
-    hub.publish("ready", dry_run=False, category="default", threshold_db=-30)
+    hub.publish("ready", dry_run=False, category="default", threshold_db=-30, verified=True)
     assert hub.request({"command":"status"})["state"]["dry_run"] is False

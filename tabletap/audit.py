@@ -58,7 +58,7 @@ class WorkNoiseStats:
             reason = record.get("reason")
             if isinstance(reason, str) and reason:
                 self.rejected[reason] += 1
-        elif kind == "error":
+        elif kind in ("error", "capture_changed"):
             self.error = str(record.get("message") or "Audio bridge reported an error")
 
     def result(self, duration_sec: float, observed_sec: float, complete: bool) -> dict:

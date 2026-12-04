@@ -36,7 +36,7 @@ def preview_cmd(config_path=None, duration=None):
             print(f"\r  {db:6.1f} dB |{bar.ljust(50)}| threshold {fields['threshold_db']:.1f}", end="", flush=True)
         elif kind == "gesture":
             print(f"\nDetected: {fields['pattern'].upper()} (preview)")
-        elif kind == "error":
+        elif kind in ("error", "capture_changed"):
             print("\n[tabletap] " + fields["message"], file=sys.stderr)
         elif kind == "stopped":
             print("\n[tabletap] Preview stopped.")
@@ -55,7 +55,7 @@ def main():
     start_p = sub.add_parser("start", help="Start the tabletap daemon")
     start_p.add_argument("-c", "--config", help="Path to config.yaml")
     start_p.add_argument("--category", help="Action category to use (productivity, multitasking, media)")
-    start_p.add_argument("--preview", action="store_true", help="Start the background service with actions disabled")
+    start_p.add_argument("--preview", action="store_true", help="Start safe preview (also the default)")
     control_p = sub.add_parser("control", help="Control or watch the running background listener")
     control_p.add_argument("operation", choices=("status","watch","safe","stop","reload","arm"))
     control_p.add_argument("--category")
@@ -67,6 +67,7 @@ def main():
     cal_p = sub.add_parser("calibrate", help="Calibrate noise floor and threshold")
     cal_p.add_argument("-c", "--config", help="Path to config.yaml")
     cal_p.add_argument("-d", "--duration", type=int, help="Duration in seconds")
+    cal_p.add_argument("--verify-only", action="store_true", help="Validate the current profile without refitting")
     cal_p.add_argument("--no-save", action="store_true", help="Don't save calibration to config (dry-run)")
 
     test_p = sub.add_parser("test", help="Dry-run mode: detect taps but don't execute actions")
@@ -78,6 +79,12 @@ def main():
     audit_p.add_argument("-c", "--config", help="Path to config.yaml")
     audit_p.add_argument("--json", action="store_true", help="One JSON result, for local scripts and bug reports")
 
+    replay_p = sub.add_parser("replay", help="Compare detection on local labeled WAVs with a no-op sink")
+    replay_p.add_argument("--config", required=True)
+    replay_p.add_argument("--manifest", required=True)
+    replay_p.add_argument("--chunk-size", type=int)
+    replay_p.add_argument("--revision", help="Commit SHA for this run")
+
     init_p = sub.add_parser("init", help="Create default config at ~/.config/tabletap/config.yaml")
     init_p.add_argument("--path", help="Custom destination path")
 
@@ -87,7 +94,6 @@ def main():
     sub.add_parser("doctor", help="Check microphone, shortcuts, config, and OpenTUI installation")
     service_p = sub.add_parser("service", help="Manage optional background systemd user-service integration")
     service_p.add_argument("service_action", choices=("install", "uninstall", "path"))
-    service_p.add_argument("--live", action="store_true", help="Explicitly enable persistent live actions for an installed service")
     devices_p = sub.add_parser("devices", help="List available microphone input devices")
     devices_p.add_argument("--json", action="store_true", help="Machine-readable microphone list")
     bridge_p = sub.add_parser("bridge", help=argparse.SUPPRESS)
@@ -107,6 +113,17 @@ def main():
     tui_p.add_argument("--demo", action="store_true", help="Preview TUI without opening the microphone")
 
     args = parser.parse_args()
+
+    if args.command == "replay":
+        import json
+        import wave
+        import yaml
+        from .replay import replay
+        try:
+            print(json.dumps(replay(args.config, args.manifest, args.chunk_size, args.revision), indent=2))
+        except (OSError, ValueError, KeyError, TypeError, EOFError, wave.Error, yaml.YAMLError) as exc:
+            parser.error(f"Replay input: {exc}")
+        return
 
     if args.command == "init":
         dest = init_config(args.path)
@@ -174,7 +191,7 @@ def main():
         if args.service_action == "path":
             print(user_service_path())
         elif args.service_action == "install":
-            path = install_user_service(sys.executable, live=args.live)
+            path = install_user_service(sys.executable)
             print(f"[tabletap] Created {path} (uses {sys.executable})")
             print("Run: systemctl --user daemon-reload")
             print("Then: systemctl --user enable --now tabletap.service")
@@ -298,10 +315,10 @@ def main():
         sys.exit(subprocess.call(cmd, cwd=str(ui.parent), env=env))
 
     if args.command == "bridge":
-        from .bridge import run_bridge, run_calibration
+        from .bridge import stream_bridge, run_calibration
         if args.calibrate:
             sys.exit(run_calibration(config_path=args.config))
-        sys.exit(run_bridge(
+        sys.exit(stream_bridge(
             config_path=args.config,
             category=args.category,
             dry_run=args.dry_run,
@@ -336,12 +353,18 @@ def main():
         if not lock.acquire():
             parser.error("Stop the TableTap listener before calibration")
         try:
-            from .acoustic_profiles import device_identity
-            identity = None if args.no_save else device_identity(cfg)
-            result = calibrate(cfg, duration_sec=args.duration if hasattr(args, "duration") else None)
+            from .config import DEFAULT_PATHS, invalidate_calibration
+            from .mic import MicDisconnected
+            path = args.config or next(path for path in DEFAULT_PATHS if path.exists())
+            if not args.no_save and cfg.get("calibration", {}).get("validated"):
+                invalidate_calibration(path)
+                cfg = load_config(path)
+            result = calibrate(cfg, duration_sec=args.duration, config_path=path,
+                               verify_only=args.verify_only)
             
             if not args.no_save:
-                config_path = save_calibration(cfg, result, args.config if hasattr(args, "config") else None, identity=identity)
+                config_path = save_calibration(cfg, result, args.config, identity=result["device_key"],
+                                               reset_offset=not args.verify_only)
                 print(f"\n✓ Calibration saved to {config_path}")
                 print(f"\nCalibration values:")
                 print(f"  noise_floor_db: {result['noise_floor_db']}")
@@ -354,7 +377,7 @@ def main():
                 print(f"    slam_peak_db: {result['slam_peak_db']}")
                 print(f"    threshold_db: {result['threshold_db']}")
 
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (MicDisconnected, OSError, ValueError, RuntimeError) as exc:
             parser.error(str(exc))
         finally:
             lock.release()
