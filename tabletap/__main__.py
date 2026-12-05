@@ -112,7 +112,42 @@ def main():
     tui_p = sub.add_parser("tui", help="Launch OpenTUI terminal dashboard")
     tui_p.add_argument("--demo", action="store_true", help="Preview TUI without opening the microphone")
 
+    sound = sub.add_parser("sound-lab", help="Fit, classify or evaluate short local WAVs (no actions)")
+    sound.add_argument("operation", choices=("fit", "classify", "evaluate"))
+    sound.add_argument("input", help="Manifest JSON for fit/evaluate; PCM WAV for classify")
+    sound.add_argument("--model", required=True, help="Local acoustic model JSON")
+    sample = sub.add_parser("sound-record", help="Explicitly record a short local WAV (no actions)")
+    sample.add_argument("output", help="New WAV file")
+    sample.add_argument("--config", help="Path to TableTap config")
+    sample.add_argument("--seconds", type=float, default=1)
+    sound_live = sub.add_parser("sound-listen", help="Preview sound labels live; nothing is saved or executed")
+    sound_live.add_argument("--model", required=True)
+    sound_live.add_argument("--config", help="Path to TableTap config")
+    sound_live.add_argument("--seconds", type=float, default=15)
+
     args = parser.parse_args()
+
+    if args.command in ("sound-lab", "sound-record", "sound-listen"):
+        import json
+        import wave
+        from .mic import MicDisconnected
+        try:
+            if args.command == "sound-lab":
+                from .sound_lab import run
+                result = run(args)
+            elif args.command == "sound-record":
+                from .sound_lab import record
+                result = record(args.output, args.config, args.seconds)
+            else:
+                from .sound_lab import listen
+                listen(args.model, args.config, args.seconds, lambda event: print(json.dumps(event), flush=True))
+                return
+            print(json.dumps(result, indent=2))
+        except KeyboardInterrupt:
+            return
+        except (OSError, ValueError, ImportError, MicDisconnected, EOFError, wave.Error) as exc:
+            parser.error(str(exc))
+        return
 
     if args.command == "replay":
         import json
