@@ -503,5 +503,5 @@ Developer replay uses explicit local WAV fixtures and sends mapped events to a n
 ### Sound Lab preview
 
 [Sound Lab](docs/sound-lab.md) can learn to distinguish gentle knocks, taps,
-claps and background audio on your desk. The separate voice intent preview
-labels short requests locally. Neither preview executes an action.
+claps, finger snaps, typing, sudden noise and background audio on your desk.
+Use an explicit local recording or the short live preview; no actions execute.

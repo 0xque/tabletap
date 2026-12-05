@@ -120,14 +120,14 @@ def main():
     sample.add_argument("output", help="New WAV file")
     sample.add_argument("--config", help="Path to TableTap config")
     sample.add_argument("--seconds", type=float, default=1)
-    voice = sub.add_parser("voice-intent", help="Classify an explicit transcript or local WAV (no actions)")
-    voice_input = voice.add_mutually_exclusive_group(required=True)
-    voice_input.add_argument("--text")
-    voice_input.add_argument("--wav")
-    voice.add_argument("--model", help="Local whisper.cpp model for WAV input")
+    sound_live = sub.add_parser("sound-listen", help="Preview sound labels live; nothing is saved or executed")
+    sound_live.add_argument("--model", required=True)
+    sound_live.add_argument("--config", help="Path to TableTap config")
+    sound_live.add_argument("--seconds", type=float, default=15)
+
     args = parser.parse_args()
 
-    if args.command in ("sound-lab", "sound-record", "voice-intent"):
+    if args.command in ("sound-lab", "sound-record", "sound-listen"):
         import json
         import wave
         from .mic import MicDisconnected
@@ -139,11 +139,12 @@ def main():
                 from .sound_lab import record
                 result = record(args.output, args.config, args.seconds)
             else:
-                from .voice_intent import classify, from_wav
-                if bool(args.wav) != bool(args.model):
-                    raise ValueError("--wav and --model must be used together")
-                result = from_wav(args.wav, args.model) if args.wav else classify(args.text)
+                from .sound_lab import listen
+                listen(args.model, args.config, args.seconds, lambda event: print(json.dumps(event), flush=True))
+                return
             print(json.dumps(result, indent=2))
+        except KeyboardInterrupt:
+            return
         except (OSError, ValueError, ImportError, MicDisconnected, EOFError, wave.Error) as exc:
             parser.error(str(exc))
         return

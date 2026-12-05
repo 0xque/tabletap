@@ -7,7 +7,7 @@ import wave
 import numpy as np
 import pytest
 
-from tabletap import sound_lab as lab, voice_intent as voice
+from tabletap import sound_lab as lab
 
 
 def make_wav(path, label, seed, rate=16000):
@@ -22,6 +22,16 @@ def make_wav(path, label, seed, rate=16000):
         event = .27 * np.cos(2 * np.pi * 950 * t) * np.exp(-t / .010)
     elif label == "clap":
         event = .49 * rng.uniform(-1, 1, len(t)) * np.exp(-t / .023)
+    elif label == "finger_snap":
+        event = .22 * np.cos(2 * np.pi * 3400 * t) * np.exp(-t / .0028)
+    elif label == "typing":
+        event = np.zeros_like(t)
+        for time in (0., .08, .19, .25, .35, .44, .52):
+            j = int(rate * time)
+            tt = t[:len(t)-j]
+            event[j:] += .105 * np.cos(2 * np.pi * 1900 * tt) * np.exp(-tt / .009)
+    elif label == "sudden_noise":
+        event = .20 * rng.uniform(-1, 1, len(t)) * np.exp(-t / .095)
     elif label == "background":
         event = .04 * np.cos(2 * np.pi * 380 * t) * (.85 + .15 * np.sin(t * 76)) * np.exp(-t / .24)
     else:
@@ -53,13 +63,13 @@ def test_end_to_end_acoustic_cli(tmp_path):
                                "--model", str(model_path)], capture_output=True, text=True)
     outcome = run("fit", training)
     assert outcome.returncode == 0, outcome.stderr
-    assert json.loads(outcome.stdout)["trained"] == 24
-    assert model_path.stat().st_size < 3000
+    assert json.loads(outcome.stdout)["trained"] == 42
+    assert model_path.stat().st_size < 5000
     assert run("fit", training).returncode != 0
     heldout = run("evaluate", manifest(tmp_path, 1000, per=3))
     assert heldout.returncode == 0, heldout.stderr
     matrix = json.loads(heldout.stdout)
-    assert matrix == {"samples": 12, "confusion": {k: {k: 3} for k in lab.LABELS}, "actions": False}
+    assert matrix == {"samples": 21, "confusion": {k: {k: 3} for k in lab.LABELS}, "actions": False}
     assert "also used for training" in run("evaluate", training).stderr
     clip = make_wav(tmp_path / "different.wav", "tap", 2300)
     assert json.loads(run("classify", clip).stdout)["label"] == "tap"
@@ -87,42 +97,6 @@ def test_duplicate_and_truncated_audio(tmp_path):
     wav.write_bytes(wav.read_bytes()[:-12])
     with pytest.raises(ValueError, match="Truncated"):
         lab.read_pcm(wav)
-
-
-@pytest.mark.parametrize("text,intent", [
-    ("I need to revise this chapter", "study"),
-    ("Set a timer for five minutes", "timer"),
-    ("Play music please", "media"),
-    ("Write this down", "note"),
-    ("don't set a timer", "unknown"),
-    ("Study and set a timer", "unknown"),
-    ("I bought some apples", "unknown"),
-    ("Mediastudy", "unknown"),
-])
-def test_voice_intents_have_no_action(text, intent):
-    result = voice.classify(text)
-    assert result["intent"] == intent
-    assert result["actions"] is False
-
-
-def test_local_voice_adapter_resamples_and_drops_transcript(tmp_path, monkeypatch):
-    wav = make_wav(tmp_path / "in.wav", "background", 0, rate=44100)
-    model = tmp_path / "test.bin"
-    model.touch()
-    monkeypatch.setattr(voice.shutil, "which", lambda _: "/bin/whisper-cli")
-    outputs = []
-    def run(cmd, **kwargs):
-        assert "-ng" in cmd and kwargs["timeout"] == 60
-        with wave.open(cmd[cmd.index("-f") + 1], "rb") as f:
-            assert (f.getnchannels(), f.getframerate(), f.getsampwidth()) == (1, 16000, 2)
-        from pathlib import Path
-        output = Path(cmd[-1] + ".txt")
-        outputs.append(output)
-        output.write_text("Play music please")
-        return SimpleNamespace(returncode=0)
-    monkeypatch.setattr(voice.subprocess, "run", run)
-    assert voice.from_wav(wav, model) == {"intent": "media", "matched_cues": 1, "actions": False}
-    assert not outputs[0].exists()
 
 
 def test_capture_is_explicit_bounded_and_non_overwriting(tmp_path, monkeypatch):
@@ -159,3 +133,34 @@ def test_capture_is_explicit_bounded_and_non_overwriting(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="Recording must"):
         lab.record(tmp_path / "over.wav", None, float("inf"))
     assert calls == ["locked", "opened", "closed", "released"]
+
+
+def test_live_preview_uses_overlap_without_saving_audio(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    training = manifest(tmp_path, 0)
+    model = tmp_path / "model.json"
+    model.write_text(json.dumps(lab.fit(training)))
+    before = set(tmp_path.iterdir())
+    rate = 16000
+    n = int(2.25 * rate)
+    pcm = np.zeros(n + 1024, dtype="<i2")
+    q = int(1.10 * rate)
+    t = np.arange(rate // 3) / rate
+    pcm[q:q+len(t)] = np.rint(.27 * np.cos(2 * np.pi * 950 * t) * np.exp(-t / .010) * 32768)
+    class Capture:
+        sample_rate, channels, offset = rate, 1, 0
+        def read_chunk(self):
+            i = self.offset
+            self.offset += 1024
+            return pcm[i:self.offset]
+    @contextmanager
+    def capture(_):
+        yield Capture(), SimpleNamespace(check=lambda **_: None)
+    monkeypatch.setattr(lab, "_capture", capture)
+    events = []
+    lab.listen(model, None, 2.25, events.append)
+    assert [e["seconds"] for e in events] == [1.0, 1.5, 2.0, 2.25]
+    assert events[0]["label"] == "unknown"
+    assert events[1]["label"] == "tap"
+    assert all(e["actions"] is False for e in events)
+    assert set(tmp_path.iterdir()) == before

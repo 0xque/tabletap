@@ -1,16 +1,19 @@
-"""Opt-in WAV classification. This module never opens a mic or dispatches actions."""
+"""Opt-in sound classification. Microphone use is explicit; no actions execute."""
+from contextlib import contextmanager
 import hashlib
 import json
 from pathlib import Path
 import wave
 
 import numpy as np
+from scipy.signal import find_peaks
 
-LABELS = ("gentle_knock", "tap", "clap", "background")
+LABELS = ("gentle_knock", "tap", "clap", "finger_snap", "typing",
+          "sudden_noise", "background")
 # Features use physical units, with typical perceptible differences as scales.
-SCALE = np.array([8., 8., 2., .25, .25, .06])
+SCALE = np.array([14., 8., 1.5, .25, .25, .12, 1.3, .22, .25])
 DIM = len(SCALE)
-SCHEMA = "tabletap-sound-lab-v1"
+SCHEMA = "tabletap-sound-lab-v2"
 
 
 def read_pcm(path, max_seconds=2):
@@ -52,8 +55,21 @@ def features(x, rate):
     hi = float(np.sum(spread[freq > 2400]) / energy)
     # Reject sustained sound using duration and decay as well as spectral shape.
     tail = float(np.sum(power[int(rate * .075):]) / np.sum(power))
+    # Keep the local impact shape and also model the wider activity pattern:
+    # a series of keystrokes can resemble one snap if only the peak is used.
+    hop = max(1, int(rate * .005))
+    frames = x[:len(x) // hop * hop].reshape(-1, hop)
+    envelope = np.sqrt(np.mean(frames ** 2, axis=1))
+    floor = float(np.quantile(envelope, .2))
+    ceiling = float(np.max(envelope))
+    cutoff = max(4 * floor, .18 * ceiling, .0006)
+    peaks, _ = find_peaks(envelope, height=cutoff, distance=8,
+                          prominence=max(.13 * ceiling, 2 * floor))
+    active = float(np.mean(envelope >= cutoff))
+    mid = float(np.sum(spread[(freq >= 450) & (freq <= 2400)]) / energy)
     return np.array([20 * np.log10(peak), 20 * np.log10(peak / rms),
-                     np.log1p(width * 1000), lo, hi, tail]) / SCALE
+                     np.log1p(width * 1000), lo, hi, tail,
+                     np.log1p(len(peaks)), active, mid]) / SCALE
 
 
 def _json(path):
@@ -108,7 +124,7 @@ def _validate(model):
     if not isinstance(labels, dict) or set(labels) != set(LABELS):
         raise ValueError("Acoustic model labels do not match")
     hashes = model.get("training_hashes")
-    if not isinstance(hashes, list) or not 20 <= len(hashes) <= 240 or any(
+    if not isinstance(hashes, list) or not 5 * len(LABELS) <= len(hashes) <= 240 or any(
         not isinstance(h, str) or len(h) != 64 or any(c not in "0123456789abcdef" for c in h) for h in hashes
     ) or len(set(hashes)) != len(hashes):
         raise ValueError("Invalid acoustic model training fingerprints")
@@ -157,52 +173,100 @@ def run(args):
     return {"samples": count, "confusion": matrix, "actions": False}
 
 
+@contextmanager
+def _capture(config_path):
+    from .config import load_config
+    from .lock import PIDLock
+    from .mic import CaptureGuard, MicCapture
+
+    lock = PIDLock()
+    if not lock.acquire():
+        raise ValueError("Stop the TableTap listener before using the Sound Lab microphone")
+    try:
+        cfg = load_config(config_path)
+        guard = CaptureGuard(cfg, config_path)
+        with MicCapture(cfg.get("audio", {}), guard=guard) as mic:
+            if not 8000 <= mic.sample_rate <= 96000 or mic.channels not in (1, 2):
+                raise ValueError("Use an 8–96 kHz mono or stereo input")
+            yield mic, guard
+    finally:
+        lock.release()
+
+
+def _frames(mic, guard, remaining):
+    chunks = []
+    while remaining:
+        guard.check()
+        frame = mic.read_chunk()[:remaining]
+        guard.check(read=True)
+        if not len(frame):
+            raise ValueError("Microphone returned an empty frame")
+        chunks.append(np.asarray(frame, dtype="<i2"))
+        remaining -= len(frame)
+    return np.concatenate(chunks)
+
+
 def record(path, config_path, seconds):
     """Explicit, time-bounded mic capture, with no background listener or actions."""
     import os
     import tempfile
 
-    from .config import load_config
-    from .lock import PIDLock
-    from .mic import CaptureGuard, MicCapture
-
-    if not .25 <= seconds <= 15:
-        raise ValueError("Recording must be between 0.25 and 15 seconds")
+    if not .25 <= seconds <= 2:
+        raise ValueError("Recording must be between 0.25 and 2 seconds")
     target = Path(path)
     if target.suffix.lower() != ".wav" or target.exists() or target.is_symlink():
         raise ValueError("Recording requires a new .wav filename")
     if not target.parent.is_dir():
         raise ValueError("The recording folder does not exist")
-    lock = PIDLock()
-    if not lock.acquire():
-        raise ValueError("Stop the TableTap listener before recording a sample")
-    try:
-        cfg = load_config(config_path)
-        audio = cfg.get("audio", {})
-        guard = CaptureGuard(cfg, config_path)
-        with MicCapture(audio, guard=guard) as mic:
-            rate, ch = mic.sample_rate, mic.channels
-            if not 8000 <= rate <= 96000 or ch not in (1, 2):
-                raise ValueError("Use an 8–96 kHz mono or stereo input")
-            remaining = int(seconds * rate)
-            chunks = []
-            while remaining:
-                guard.check()
-                frame = mic.read_chunk()[:remaining]
-                guard.check(read=True)
-                if not len(frame):
-                    raise ValueError("Microphone returned an empty frame")
-                chunks.append(np.asarray(frame, dtype="<i2").tobytes())
-                remaining -= len(frame)
-            guard.check(force=True)
-        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".tabletap-sample-") as temp:
-            with wave.open(temp, "wb") as sink:
-                sink.setnchannels(ch)
-                sink.setsampwidth(2)
-                sink.setframerate(rate)
-                sink.writeframes(b"".join(chunks))
-            temp.flush()
-            os.link(temp.name, target)  # atomic and does not overwrite
-        return {"recorded": str(target), "seconds": seconds, "actions": False}
-    finally:
-        lock.release()
+    with _capture(config_path) as (mic, guard):
+        rate, ch = mic.sample_rate, mic.channels
+        frames = _frames(mic, guard, int(seconds * rate))
+        guard.check(force=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".tabletap-sample-") as temp:
+        with wave.open(temp, "wb") as sink:
+            sink.setnchannels(ch)
+            sink.setsampwidth(2)
+            sink.setframerate(rate)
+            sink.writeframes(frames.tobytes())
+        temp.flush()
+        os.link(temp.name, target)  # atomic and does not overwrite
+    return {"recorded": str(target), "seconds": seconds, "actions": False}
+
+
+def listen(path, config_path, seconds, emit):
+    """Classify rolling windows for an explicitly started, bounded preview."""
+    if not 1 <= seconds <= 60:
+        raise ValueError("Live preview must be between 1 and 60 seconds")
+    model = _validate(_json(path))
+    with _capture(config_path) as (mic, guard):
+        rate = mic.sample_rate
+        duration = int(seconds * rate)
+        hop = rate // 2
+        window = np.empty((0, mic.channels), dtype="<i2")
+        read = 0
+        carry = np.empty_like(window)
+        while read < duration:
+            count = min(hop, duration - read)
+            if len(carry) < count:
+                # Preserve the unused tail between windows, so timing does not drift.
+                need = count - len(carry)
+                chunks = []
+                while need > 0:
+                    guard.check()
+                    chunk = mic.read_chunk().reshape(-1, mic.channels)
+                    guard.check(read=True)
+                    if not len(chunk):
+                        raise ValueError("Microphone returned an empty frame")
+                    chunks.append(chunk)
+                    need -= len(chunk)
+                carry = np.concatenate((carry, *chunks))
+            block, carry = carry[:count], carry[count:]
+            window = np.concatenate((window, block))[-rate:]
+            read += count
+            if len(window) < rate:
+                continue
+            x = window.astype(float) / 32768
+            lane = int(np.argmax(np.mean(x * x, axis=0)))
+            result = predict(model, features(x[:, lane], rate))
+            emit({**result, "seconds": round(read / rate, 3), "actions": False})
+        guard.check(force=True)
