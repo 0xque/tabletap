@@ -34,10 +34,12 @@ def read_pcm(path, max_seconds=2):
 
 
 def features(x, rate):
+    # Detect clipping on the raw PCM, not after subtracting DC.
+    rails = np.abs(x) >= .995
     x = x - np.median(x)
     peak_i = int(np.argmax(np.abs(x)))
     peak = abs(x[peak_i])
-    if peak < .001 or peak >= .995 or peak_i < rate * .018 or len(x) - peak_i < rate * .080:
+    if peak < .001 or peak_i < rate * .018 or len(x) - peak_i < rate * .080:
         return None
     left = peak_i - int(rate * .018)
     right = min(len(x), peak_i + int(rate * .180))
@@ -65,6 +67,14 @@ def features(x, rate):
     cutoff = max(4 * floor, .18 * ceiling, .0006)
     peaks, _ = find_peaks(envelope, height=cutoff, distance=8,
                           prominence=max(.13 * ceiling, 2 * floor))
+    if np.any(rails):
+        # A built-in keyboard is close to the mic. Brief flat peaks can
+        # still leave usable typing rhythm; isolated or sustained clipping
+        # is not enough to identify an impact.
+        starts_and_ends = np.flatnonzero(np.diff(np.r_[False, rails, False]))
+        longest = max(starts_and_ends[1::2] - starts_and_ends[::2])
+        if len(peaks) < 3 or np.mean(rails) > .012 or longest > max(1, int(rate * .002)):
+            return None
     active = float(np.mean(envelope >= cutoff))
     mid = float(np.sum(spread[(freq >= 450) & (freq <= 2400)]) / energy)
     return np.array([20 * np.log10(peak), 20 * np.log10(peak / rms),

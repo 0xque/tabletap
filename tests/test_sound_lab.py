@@ -164,3 +164,19 @@ def test_live_preview_uses_overlap_without_saving_audio(tmp_path, monkeypatch):
     assert events[1]["label"] == "tap"
     assert all(e["actions"] is False for e in events)
     assert set(tmp_path.iterdir()) == before
+
+
+def test_brief_clipping_preserves_repeated_typing_but_not_a_clipped_single_impact():
+    rate = 16000
+    t = np.arange(rate // 10) / rate
+    keys = np.zeros(rate)
+    for onset in (.25, .37, .53, .68):
+        start = int(onset * rate)
+        pulse = 1.8 * np.cos(2 * np.pi * 1900 * t) * np.exp(-t / .007)
+        keys[start:start+len(t)] = np.clip(pulse, -1., 32767/32768)
+    assert np.any(np.abs(keys) >= .995)
+    assert lab.features(keys, rate) is not None
+    keys[int(.37*rate):] = 0
+    assert lab.features(keys, rate) is None
+    keys[int(.40*rate):int(.50*rate)] = 32767/32768
+    assert lab.features(keys, rate) is None
