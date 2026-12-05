@@ -499,3 +499,9 @@ Existing YAML is not rewritten automatically. Old hold mappings and hold setting
 ## Detector replay and release validation
 
 Developer replay uses explicit local WAV fixtures and sends mapped events to a no-op sink. Real-hardware recall, false actions per hour, latency, listener resource use, setup time, and lifecycle targets are unmeasured. See the [offline replay protocol](docs/DETECTOR_REPLAY.md) and [release verification checklist](docs/RELEASE_CHECKLIST.md).
+
+### Sound Lab preview
+
+[Sound Lab](docs/sound-lab.md) can learn to distinguish gentle knocks, taps,
+claps and background audio on your desk. The separate voice intent preview
+labels short requests locally. Neither preview executes an action.

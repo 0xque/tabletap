@@ -1,0 +1,208 @@
+"""Opt-in WAV classification. This module never opens a mic or dispatches actions."""
+import hashlib
+import json
+from pathlib import Path
+import wave
+
+import numpy as np
+
+LABELS = ("gentle_knock", "tap", "clap", "background")
+# Features use physical units, with typical perceptible differences as scales.
+SCALE = np.array([8., 8., 2., .25, .25, .06])
+DIM = len(SCALE)
+SCHEMA = "tabletap-sound-lab-v1"
+
+
+def read_pcm(path, max_seconds=2):
+    with wave.open(str(path), "rb") as f:
+        n, rate, ch = f.getnframes(), f.getframerate(), f.getnchannels()
+        if f.getsampwidth() != 2 or not 8000 <= rate <= 96000 or ch not in (1, 2):
+            raise ValueError("Use 16-bit PCM WAV at 8–96 kHz, mono or stereo")
+        if not rate / 10 <= n <= max_seconds * rate:
+            raise ValueError(f"WAV must be 0.1–{max_seconds} seconds")
+        pcm = f.readframes(n)
+        if len(pcm) != n * ch * 2:
+            raise ValueError("Truncated WAV")
+    x = np.frombuffer(pcm, dtype="<i2").reshape(-1, ch)
+    # Preserve polarity/energy instead of cancelling opposite stereo channels.
+    lane = int(np.argmax(np.mean(x.astype(float) ** 2, axis=0)))
+    identity = hashlib.sha256(f"{rate}/{ch}/".encode() + pcm).hexdigest()
+    return x[:, lane].astype(float) / 32768, rate, identity
+
+
+def features(x, rate):
+    x = x - np.median(x)
+    peak_i = int(np.argmax(np.abs(x)))
+    peak = abs(x[peak_i])
+    if peak < .001 or peak >= .995 or peak_i < rate * .018 or len(x) - peak_i < rate * .080:
+        return None
+    left = peak_i - int(rate * .018)
+    right = min(len(x), peak_i + int(rate * .180))
+    segment = x[left:right]
+    power = segment ** 2
+    if np.sum(power) == 0:
+        return None
+    cdf = np.cumsum(power) / np.sum(power)
+    width = (np.searchsorted(cdf, .95) - np.searchsorted(cdf, .05)) / rate
+    rms = np.sqrt(np.mean(power))
+    spread = np.abs(np.fft.rfft(segment)) ** 2
+    freq = np.fft.rfftfreq(len(segment), 1 / rate)
+    energy = max(float(np.sum(spread)), 1e-20)
+    lo = float(np.sum(spread[freq < 450]) / energy)
+    hi = float(np.sum(spread[freq > 2400]) / energy)
+    # Reject sustained sound using duration and decay as well as spectral shape.
+    tail = float(np.sum(power[int(rate * .075):]) / np.sum(power))
+    return np.array([20 * np.log10(peak), 20 * np.log10(peak / rms),
+                     np.log1p(width * 1000), lo, hi, tail]) / SCALE
+
+
+def _json(path):
+    with Path(path).open("rb") as src:
+        data = src.read(256 * 1024 + 1)
+    if len(data) > 256 * 1024:
+        raise ValueError("Sound Lab JSON exceeds 256 KiB")
+    return json.loads(data)
+
+
+def samples(path):
+    path = Path(path)
+    rows = _json(path)
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 240:
+        raise ValueError("Manifest must be a JSON list of 1–240 labeled recordings")
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("label") not in LABELS or not isinstance(row.get("wav"), str):
+            raise ValueError("Each sample needs a supported label and a WAV path")
+        x, rate, digest = read_pcm(path.parent / row["wav"])
+        if digest in seen:
+            raise ValueError("Duplicate audio in manifest")
+        seen.add(digest)
+        yield row["label"], digest, features(x, rate)
+
+
+def fit(path):
+    groups = {k: [] for k in LABELS}
+    seen = []
+    for label, digest, f in samples(path):
+        seen.append(digest)
+        if f is None:
+            if label == "background":
+                continue
+            raise ValueError(f"Unusable {label} clip: leave silence around a single unclipped impact")
+        groups[label].append(f)
+    if any(len(group) < 5 for group in groups.values()):
+        raise ValueError("Need at least five usable distinct clips per label, including background sounds")
+    model = {"schema": SCHEMA, "labels": {}, "training_hashes": seen}
+    for label, group in groups.items():
+        center = np.median(group, axis=0)
+        distances = np.linalg.norm(group - center, axis=1)
+        radius = float(np.clip(np.percentile(distances, 90) + .30, .48, 2.25))
+        model["labels"][label] = {"center": center.tolist(), "radius": radius}
+    return model
+
+
+def _validate(model):
+    if not isinstance(model, dict) or model.get("schema") != SCHEMA:
+        raise ValueError("Unknown acoustic model format")
+    labels = model.get("labels")
+    if not isinstance(labels, dict) or set(labels) != set(LABELS):
+        raise ValueError("Acoustic model labels do not match")
+    hashes = model.get("training_hashes")
+    if not isinstance(hashes, list) or not 20 <= len(hashes) <= 240 or any(
+        not isinstance(h, str) or len(h) != 64 or any(c not in "0123456789abcdef" for c in h) for h in hashes
+    ) or len(set(hashes)) != len(hashes):
+        raise ValueError("Invalid acoustic model training fingerprints")
+    for item in labels.values():
+        if not isinstance(item, dict):
+            raise ValueError("Invalid acoustic prototype")
+        row, radius = item.get("center"), item.get("radius")
+        if not isinstance(row, list) or len(row) != DIM or any(
+            type(x) not in (int, float) or not -1000 <= x <= 1000 for x in row
+        ) or type(radius) not in (int, float) or not .48 <= radius <= 2.25:
+            raise ValueError("Invalid acoustic prototype")
+    return model
+
+
+def predict(model, feature):
+    if feature is None:
+        return {"label": "unknown", "reason": "no clean isolated event"}
+    distances = sorted((float(np.linalg.norm(feature - proto["center"])), label, proto["radius"])
+                       for label, proto in model["labels"].items())
+    (distance, label, radius), (second, *_rest) = distances[:2]
+    if distance > radius or second - distance < .32:
+        return {"label": "unknown", "reason": "ambiguous or outside calibration"}
+    return {"label": label, "distance": round(distance, 3), "margin": round(second - distance, 3)}
+
+
+def run(args):
+    if args.operation == "fit":
+        model = fit(args.input)
+        with Path(args.model).open("x", encoding="utf-8") as dst:
+            json.dump(model, dst, allow_nan=False, separators=(",", ":"))
+        return {"trained": len(model["training_hashes"]), "labels": LABELS, "actions": False}
+    model = _validate(_json(args.model))
+    if args.operation == "classify":
+        x, rate, _ = read_pcm(args.input)
+        return {**predict(model, features(x, rate)), "actions": False}
+    matrix = {label: {} for label in LABELS}
+    training = set(model["training_hashes"])
+    count = 0
+    for expected, digest, feature in samples(args.input):
+        if digest in training:
+            raise ValueError("Evaluation contains audio also used for training")
+        actual = predict(model, feature)["label"]
+        stats = matrix[expected]
+        stats[actual] = stats.get(actual, 0) + 1
+        count += 1
+    return {"samples": count, "confusion": matrix, "actions": False}
+
+
+def record(path, config_path, seconds):
+    """Explicit, time-bounded mic capture, with no background listener or actions."""
+    import os
+    import tempfile
+
+    from .config import load_config
+    from .lock import PIDLock
+    from .mic import CaptureGuard, MicCapture
+
+    if not .25 <= seconds <= 15:
+        raise ValueError("Recording must be between 0.25 and 15 seconds")
+    target = Path(path)
+    if target.suffix.lower() != ".wav" or target.exists() or target.is_symlink():
+        raise ValueError("Recording requires a new .wav filename")
+    if not target.parent.is_dir():
+        raise ValueError("The recording folder does not exist")
+    lock = PIDLock()
+    if not lock.acquire():
+        raise ValueError("Stop the TableTap listener before recording a sample")
+    try:
+        cfg = load_config(config_path)
+        audio = cfg.get("audio", {})
+        guard = CaptureGuard(cfg, config_path)
+        with MicCapture(audio, guard=guard) as mic:
+            rate, ch = mic.sample_rate, mic.channels
+            if not 8000 <= rate <= 96000 or ch not in (1, 2):
+                raise ValueError("Use an 8–96 kHz mono or stereo input")
+            remaining = int(seconds * rate)
+            chunks = []
+            while remaining:
+                guard.check()
+                frame = mic.read_chunk()[:remaining]
+                guard.check(read=True)
+                if not len(frame):
+                    raise ValueError("Microphone returned an empty frame")
+                chunks.append(np.asarray(frame, dtype="<i2").tobytes())
+                remaining -= len(frame)
+            guard.check(force=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".tabletap-sample-") as temp:
+            with wave.open(temp, "wb") as sink:
+                sink.setnchannels(ch)
+                sink.setsampwidth(2)
+                sink.setframerate(rate)
+                sink.writeframes(b"".join(chunks))
+            temp.flush()
+            os.link(temp.name, target)  # atomic and does not overwrite
+        return {"recorded": str(target), "seconds": seconds, "actions": False}
+    finally:
+        lock.release()
